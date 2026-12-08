@@ -421,6 +421,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         else if a == "down" { browser?.list.move(by: 1) }
         else if a == "open" { browser?.openSelected() }
         else if a == "up" { browser?.up() }
+        else if a.hasPrefix("keys:") { browser?.press(String(a.dropFirst(5))) }
         else if let action = Action(rawValue: a) { perform(action) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self.run(actions.dropFirst(), then: path) }
     }

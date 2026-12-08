@@ -75,3 +75,20 @@ final class CrumbTests: XCTestCase {
         XCTAssertTrue(BrowserView.isInside(deep, URL(fileURLWithPath: "/")))
     }
 }
+
+final class TrashTests: XCTestCase {
+    /// Moving to the Bin is recoverable: the file leaves, and restore puts it back with its contents.
+    func testTrashAndRestore() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("uview-trash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("a.png")
+        try Data("x".utf8).write(to: file)
+        let (moved, failed) = Trash.move([file])
+        XCTAssertEqual(failed, [])
+        XCTAssertEqual(moved.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(Trash.restore(moved), [file])
+        XCTAssertEqual(try Data(contentsOf: file), Data("x".utf8))
+    }
+}

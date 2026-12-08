@@ -195,6 +195,16 @@ final class BrowserView: NSView {
     let list = ListView()
     let preview = PreviewView()
     private var pendingG = false
+    private var pendingD = false
+    private var pendingMark = false
+    /// A vim count typed before a motion or delete ("10" in 10k); nil when none.
+    private(set) var count: Int?
+    /// Where visual mode started (a row in the list); nil outside visual mode.
+    private(set) var visualAnchor: Int?
+    /// The last batch moved to the Bin, for `u`.
+    private var lastTrashed: [Trash.Moved] = []
+    /// A one-off note in the status line, cleared by the next key.
+    private var message: String?
     private var loadGeneration = 0
     private var listed = true
 
@@ -320,7 +330,7 @@ final class BrowserView: NSView {
             let w = text.size().width
             if n != here { crumbs.append((CGRect(x: x, y: pad - 4, width: w, height: 18), part.url)) }
             x += w
-            if n < parts.count - 1 {
+            if n < parts.count - 1, part.label != "/" {
                 let sep = NSAttributedString(string: " / ", attributes: style.attrs(0.25, bold: true))
                 sep.draw(at: CGPoint(x: x, y: pad - 2))
                 x += sep.size().width
@@ -331,7 +341,7 @@ final class BrowserView: NSView {
         if !recents.isEmpty {
             let line = NSMutableAttributedString()
             for (n, url) in recents.enumerated() {
-                line.append(NSAttributedString(string: "\(n + 1)", attributes: style.attrs(0.7, small: true)))
+                line.append(NSAttributedString(string: "'\(n + 1)", attributes: style.attrs(0.7, small: true)))
                 line.append(NSAttributedString(string: " \(url.lastPathComponent)   ", attributes: style.attrs(0.4, small: true)))
             }
             line.draw(at: CGPoint(x: pad, y: pad + 19))
@@ -339,7 +349,13 @@ final class BrowserView: NSView {
 
         let y = bounds.height - pad - style.row + 3
         let left = NSMutableAttributedString()
-        if searching || !query.isEmpty {
+        if let a = visualAnchor {
+            let n = abs(list.selected - a) + 1
+            left.append(NSAttributedString(string: "-- VISUAL --", attributes: style.attrs(0.9, bold: true)))
+            left.append(NSAttributedString(string: "   \(n) selected", attributes: style.attrs(0.5)))
+        } else if let message {
+            left.append(NSAttributedString(string: message, attributes: style.attrs(0.75)))
+        } else if searching || !query.isEmpty {
             left.append(NSAttributedString(string: "/", attributes: style.attrs(0.5)))
             left.append(NSAttributedString(string: query, attributes: style.attrs(0.95)))
             if searching { left.append(NSAttributedString(string: "▏", attributes: style.attrs(0.8))) }
@@ -355,8 +371,11 @@ final class BrowserView: NSView {
         }
         left.draw(at: CGPoint(x: pad, y: y))
         let pos = list.rows.isEmpty ? "0/0" : "\(list.selected + 1)/\(list.rows.count)"
-        let hint = searching ? "enter keep · esc cancel · ^n ^p move" : "h esc back · l open · / search · gg G"
+        let hint = searching ? "enter keep · esc cancel · ^n ^p move"
+            : visualAnchor != nil ? "d x to bin · esc cancel"
+            : "h esc back · l open · / search · v select · x bin · u undo"
         let right = NSMutableAttributedString(string: hint + "   ", attributes: style.attrs(0.25, small: true))
+        if let count { right.append(NSAttributedString(string: "\(count)   ", attributes: style.attrs(0.9, bold: true))) }
         right.append(NSAttributedString(string: pos, attributes: style.attrs(0.55)))
         right.draw(at: CGPoint(x: bounds.width - pad - right.size().width, y: y))
     }
@@ -371,6 +390,8 @@ final class BrowserView: NSView {
         Recents.lastFolder = folder
         query = ""
         searching = false
+        endVisual()
+        count = nil
         loadGeneration += 1
         let gen = loadGeneration
         needsLayout = true
@@ -406,13 +427,16 @@ final class BrowserView: NSView {
     }
 
     func selectionChanged() {
+        if let a = visualAnchor {
+            list.marked = min(a, list.selected)...max(a, list.selected)
+        }
         preview.show(selectedItem, neighbours: [list.selected + 1, list.selected - 1].compactMap {
             list.rows.indices.contains($0) ? items[list.rows[$0].index] : nil
         })
         needsDisplay = true
     }
 
-    /// The recent folders other than this one; 1–9 pick from this list.
+    /// The recent folders other than this one; '1 to '9 pick from this list.
     private var shownRecents: [URL] { Recents.folders.filter { $0.path != dir.path } }
 
     func openSelected() {
@@ -435,31 +459,62 @@ final class BrowserView: NSView {
         let chars = KeyChord.characters(event) ?? ""
         if searching { searchKey(event, m, chars); return }
         if m.contains(.command) || m.contains(.option) { super.keyDown(with: event); return }
-        let wasG = pendingG
+        if message != nil { message = nil; needsDisplay = true }
+        let wasG = pendingG, wasD = pendingD, wasMark = pendingMark
         pendingG = false
+        pendingD = false
+        pendingMark = false
+        // A count: 1–9 starts one, 0 continues it (a lone 0 isn't a count, as in vim).
+        if m.isEmpty, !wasMark, let digit = Int(chars), chars.count == 1, digit > 0 || count != nil {
+            count = min(99_999, (count ?? 0) * 10 + digit)
+            needsDisplay = true
+            return
+        }
+        let n = count ?? 1
+        let counted = count
+        count = nil
+        needsDisplay = true
         if m == .control {
             let half = max(1, list.visibleRows / 2)
             switch chars {
-            case "d": list.move(by: half)
-            case "u": list.move(by: -half)
-            case "f": list.move(by: list.visibleRows)
-            case "b": list.move(by: -list.visibleRows)
-            case "n", "j": list.move(by: 1)
-            case "p", "k": list.move(by: -1)
+            case "d": list.move(by: half * n)
+            case "u": list.move(by: -half * n)
+            case "f": list.move(by: list.visibleRows * n)
+            case "b": list.move(by: -list.visibleRows * n)
+            case "n", "j": list.move(by: n)
+            case "p", "k": list.move(by: -n)
             default: super.keyDown(with: event)
             }
             return
         }
+        if wasMark {   // '1 to '9: a recent folder
+            if let k = Int(chars), shownRecents.indices.contains(k - 1) { load(shownRecents[k - 1], select: nil) }
+            return
+        }
         switch (event.keyCode, chars) {
-        case (_, "g"): if wasG { list.select(0) } else { pendingG = true }
-        case (125, _), (_, "j"): list.move(by: 1)
-        case (126, _), (_, "k"): list.move(by: -1)
-        case (_, "G"): list.select(list.rows.count - 1)
-        case (36, _), (76, _), (49, _), (124, _), (_, "l"): openSelected()
+        case (_, "g"):
+            if wasG { list.select((counted ?? 1) - 1) } else { pendingG = true; count = counted }
+        case (125, _), (_, "j"): list.move(by: n)
+        case (126, _), (_, "k"): list.move(by: -n)
+        case (_, "G"): list.select(counted.map { $0 - 1 } ?? list.rows.count - 1)
+        case (_, "v"), (_, "V"):
+            if visualAnchor == nil { startVisual() } else { endVisual() }
+        case (_, "x"), (_, "X"):
+            trash(visualAnchor != nil ? visualRows : cursorRows(n))
+        case (_, "d"):
+            if visualAnchor != nil { trash(visualRows) }
+            else if wasD { trash(cursorRows(n)) }
+            else { pendingD = true; count = counted }
+        case (_, "D"): trash(visualAnchor != nil ? visualRows : cursorRows(n))
+        case (_, "u"): undoTrash()
+        case (_, "'"): pendingMark = true
+        case (36, _), (76, _), (49, _), (124, _), (_, "l"): endVisual(); openSelected()
         case (123, _), (51, _), (_, "h"), (_, "-"): up()
-        case (_, "/"): startSearch()
-        case (53, _):   // esc clears a kept filter first, then goes back a folder; it never closes anything
-            if !query.isEmpty {
+        case (_, "/"): endVisual(); startSearch()
+        case (53, _):   // esc leaves visual mode, then clears a kept filter, then goes back a folder
+            if visualAnchor != nil {
+                endVisual()
+            } else if !query.isEmpty {
                 let keep = selectedItem?.url
                 query = ""
                 refilter(keep: keep)
@@ -468,10 +523,77 @@ final class BrowserView: NSView {
             }
         case (_, "~"): load(FileManager.default.homeDirectoryForCurrentUser, select: nil)
         case (_, ","): viewer?.perform(.settings)
-        case (_, let c) where c.count == 1 && ("1"..."9").contains(c):
-            let n = Int(c)! - 1
-            if shownRecents.indices.contains(n) { load(shownRecents[n], select: nil) }
         default: super.keyDown(with: event)
+        }
+    }
+
+    // MARK: Visual mode and the Bin
+
+    private func startVisual() {
+        guard !list.rows.isEmpty else { return }
+        visualAnchor = list.selected
+        list.marked = list.selected...list.selected
+    }
+
+    private func endVisual() {
+        guard visualAnchor != nil else { return }
+        visualAnchor = nil
+        list.marked = nil
+        needsDisplay = true
+    }
+
+    private var visualRows: ClosedRange<Int> {
+        let a = visualAnchor ?? list.selected
+        return min(a, list.selected)...max(a, list.selected)
+    }
+
+    /// `n` rows from the cursor down, as `3x` or `3dd` take in vim.
+    private func cursorRows(_ n: Int) -> ClosedRange<Int> {
+        list.selected...min(list.rows.count - 1, list.selected + max(1, n) - 1)
+    }
+
+    /// Moves the images in `rows` to the Bin (folders are left alone), keeping the cursor in place.
+    private func trash(_ rows: ClosedRange<Int>) {
+        endVisual()
+        guard !list.rows.isEmpty, rows.lowerBound >= 0, rows.upperBound < list.rows.count else { return }
+        let picked = rows.map { items[list.rows[$0].index] }
+        let files = picked.filter { !$0.isFolder }.map(\.url)
+        guard !files.isEmpty else { message = "only images go to the Bin, not folders"; return }
+        let (moved, failed) = Trash.move(files)
+        lastTrashed = moved
+        let gone = Set(moved.map(\.from))
+        // Land on the first row after the range that's still there, else the one before.
+        let after = list.rows[(rows.upperBound + 1)...].first { !gone.contains(items[$0.index].url) }
+        let before = list.rows[..<rows.lowerBound].last
+        let keep = (after ?? before).map { items[$0.index].url }
+        items.removeAll { gone.contains($0.url) }
+        refilter(keep: keep)
+        var note = "\(moved.count) image\(moved.count == 1 ? "" : "s") moved to the Bin · u undo"
+        if !failed.isEmpty { note += " · \(failed.count) couldn't be moved" }
+        if files.count < picked.count { note += " · folders skipped" }
+        message = note
+    }
+
+    private func undoTrash() {
+        guard !lastTrashed.isEmpty else { message = "nothing to undo"; return }
+        let restored = Trash.restore(lastTrashed)
+        lastTrashed = []
+        message = "\(restored.count) image\(restored.count == 1 ? "" : "s") put back"
+        let note = message
+        load(dir, select: restored.first)
+        message = note
+    }
+
+    /// For the snapshot hooks: press keys as if from the keyboard ("v3jd").
+    func press(_ keys: String) {
+        for c in keys {
+            let s = String(c)
+            let code: UInt16 = s == "\u{1b}" ? 53 : 0
+            if let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                        windowNumber: window?.windowNumber ?? 0, context: nil, characters: s,
+                                        charactersIgnoringModifiers: s, isARepeat: false, keyCode: code) {
+                keyDown(with: e)
+            }
         }
     }
 
@@ -544,6 +666,8 @@ final class ListView: NSView {
     var style = BrowserStyle()
     private(set) var rows: [Row] = []
     private(set) var selected = 0
+    /// Rows picked in visual mode.
+    var marked: ClosedRange<Int>? { didSet { if marked != oldValue { needsDisplay = true } } }
 
     private var dims: [URL: CGSize] = [:]
     private var pending: [URL: Operation] = [:]
@@ -635,7 +759,10 @@ final class ListView: NSView {
         for i in first..<last {
             let r = rect(i)
             let item = items[rows[i].index]
-            if i == selected {
+            if let marked, marked.contains(i) {
+                style.fg.withAlphaComponent(i == selected ? 0.24 : 0.16).setFill()
+                NSBezierPath(rect: r).fill()
+            } else if i == selected {
                 style.fg.withAlphaComponent(0.12).setFill()
                 NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4).fill()
             }
@@ -839,5 +966,33 @@ final class PreviewView: NSView {
         ((item.url.path as NSString).abbreviatingWithTildeInPath as NSString).draw(
             with: CGRect(x: 0, y: bounds.height - infoH + 25, width: bounds.width, height: 16),
             options: [.usesLineFragmentOrigin], attributes: a)
+    }
+}
+
+/// Moving files to the Bin and back. Nothing is ever deleted outright.
+enum Trash {
+    struct Moved: Equatable { let from: URL; let to: URL }
+
+    static func move(_ urls: [URL]) -> (moved: [Moved], failed: [URL]) {
+        var moved: [Moved] = [], failed: [URL] = []
+        for url in urls {
+            var result: NSURL?
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: &result)
+                if let to = result as URL? { moved.append(Moved(from: url, to: to)) }
+            } catch {
+                failed.append(url)
+            }
+        }
+        return (moved, failed)
+    }
+
+    /// Puts files back where they were; skips any whose old place is taken. Returns their old paths.
+    static func restore(_ moved: [Moved]) -> [URL] {
+        moved.compactMap { m in
+            guard !FileManager.default.fileExists(atPath: m.from.path),
+                  (try? FileManager.default.moveItem(at: m.to, to: m.from)) != nil else { return nil }
+            return m.from
+        }
     }
 }
