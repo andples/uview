@@ -355,7 +355,7 @@ final class BrowserView: NSView {
         }
         left.draw(at: CGPoint(x: pad, y: y))
         let pos = list.rows.isEmpty ? "0/0" : "\(list.selected + 1)/\(list.rows.count)"
-        let hint = searching ? "enter keep · esc cancel · ^n ^p move" : "h back · l open · / search · gg G"
+        let hint = searching ? "enter keep · esc cancel · ^n ^p move" : "h esc back · l open · / search · gg G"
         let right = NSMutableAttributedString(string: hint + "   ", attributes: style.attrs(0.25, small: true))
         right.append(NSAttributedString(string: pos, attributes: style.attrs(0.55)))
         right.draw(at: CGPoint(x: bounds.width - pad - right.size().width, y: y))
@@ -458,11 +458,13 @@ final class BrowserView: NSView {
         case (36, _), (76, _), (49, _), (124, _), (_, "l"): openSelected()
         case (123, _), (51, _), (_, "h"), (_, "-"): up()
         case (_, "/"): startSearch()
-        case (53, _):   // esc only clears a kept filter; it never closes anything
+        case (53, _):   // esc clears a kept filter first, then goes back a folder; it never closes anything
             if !query.isEmpty {
                 let keep = selectedItem?.url
                 query = ""
                 refilter(keep: keep)
+            } else {
+                up()
             }
         case (_, "~"): load(FileManager.default.homeDirectoryForCurrentUser, select: nil)
         case (_, ","): viewer?.perform(.settings)
