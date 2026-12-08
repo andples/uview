@@ -34,25 +34,18 @@ let imageTypes: [UTType] = [
     .image, .png, .jpeg, .gif, .webP, .heic, .heif, .tiff, .bmp, .svg, .ico, .rawImage,
 ] + ["public.avif", "public.jpeg-2000", "com.adobe.photoshop-image"].compactMap { UTType($0) }
 
+// LSSetDefaultRoleHandlerForContentType is deprecated, but unlike
+// NSWorkspace.setDefaultApplication it doesn't ask the user to confirm every type.
 func setDefaultViewer(_ app: URL) {
-    let group = DispatchGroup()
-    var failed: [String] = []
-    let lock = NSLock()
+    guard let id = Bundle(url: app)?.bundleIdentifier else { fail("no bundle id in \(app.path)") }
+    var changed = 0
     for type in imageTypes {
-        group.enter()
-        NSWorkspace.shared.setDefaultApplication(at: app, toOpen: type) { error in
-            if let error {
-                lock.lock(); failed.append("\(type.identifier): \(error.localizedDescription)"); lock.unlock()
-            }
-            group.leave()
-        }
+        let status = LSSetDefaultRoleHandlerForContentType(type.identifier as CFString, .all, id as CFString)
+        if status == noErr { changed += 1 }
+        // public.image is abstract and macOS may refuse it; the concrete types are what count.
+        else if type != .image { FileHandle.standardError.write(Data("uview: \(type.identifier): error \(status)\n".utf8)) }
     }
-    if group.wait(timeout: .now() + 20) == .timedOut { fail("timed out waiting for macOS") }
-    if failed.count == imageTypes.count { fail(failed[0]) }
-    // public.image is abstract and macOS may refuse it; the concrete types are what count.
-    for f in failed where !f.hasPrefix("public.image:") {
-        FileHandle.standardError.write(Data("uview: \(f)\n".utf8))
-    }
+    if changed == 0 { fail("macOS refused every image type") }
     print("Images now open with \(app.deletingPathExtension().lastPathComponent).")
 }
 
