@@ -13,6 +13,7 @@ APP=build/uview.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/uview" "$APP/Contents/MacOS/uview"
+cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 
 TYPES=""
 for t in public.image public.png public.jpeg com.compuserve.gif org.webmproject.webp public.heic \
@@ -30,6 +31,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>uview</string>
   <key>CFBundleDisplayName</key><string>uview</string>
   <key>CFBundleExecutable</key><string>uview</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
