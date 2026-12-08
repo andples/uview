@@ -385,7 +385,7 @@ final class BrowserView: NSView {
         case (125, _), (_, "j"): list.move(by: 1)
         case (126, _), (_, "k"): list.move(by: -1)
         case (_, "G"): list.select(list.rows.count - 1)
-        case (36, _), (76, _), (124, _), (_, "l"): openSelected()
+        case (36, _), (76, _), (49, _), (124, _), (_, "l"): openSelected()
         case (123, _), (51, _), (_, "h"), (_, "-"): up()
         case (_, "/"): startSearch()
         case (53, _):   // esc only clears a kept filter; it never closes anything
