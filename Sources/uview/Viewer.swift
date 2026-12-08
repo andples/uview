@@ -420,6 +420,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         else if a.hasPrefix("/") { browser?.typeSearch(String(a.dropFirst())) }
         else if a == "down" { browser?.list.move(by: 1) }
         else if a == "open" { browser?.openSelected() }
+        else if a == "up" { browser?.up() }
         else if let action = Action(rawValue: a) { perform(action) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self.run(actions.dropFirst(), then: path) }
     }

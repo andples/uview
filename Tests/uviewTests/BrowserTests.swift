@@ -57,3 +57,21 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(Format.dims(.zero), "")
     }
 }
+
+final class CrumbTests: XCTestCase {
+    func testCrumbsStartAtHome() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let c = BrowserView.crumbs(for: home.appendingPathComponent("code/uview"))
+        XCTAssertEqual(c.map(\.label), ["~", "code", "uview"])
+        XCTAssertEqual(BrowserView.crumbs(for: URL(fileURLWithPath: "/tmp/x")).map(\.label), ["/", "tmp", "x"])
+    }
+
+    func testChildTowardAndInside() {
+        let deep = URL(fileURLWithPath: "/a/b/c/d")
+        XCTAssertEqual(BrowserView.child(of: URL(fileURLWithPath: "/a"), toward: deep)?.path, "/a/b")
+        XCTAssertNil(BrowserView.child(of: URL(fileURLWithPath: "/x"), toward: deep))
+        XCTAssertTrue(BrowserView.isInside(deep, URL(fileURLWithPath: "/a/b")))
+        XCTAssertFalse(BrowserView.isInside(URL(fileURLWithPath: "/a/bc"), URL(fileURLWithPath: "/a/b")))
+        XCTAssertTrue(BrowserView.isInside(deep, URL(fileURLWithPath: "/")))
+    }
+}

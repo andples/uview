@@ -255,9 +255,78 @@ final class BrowserView: NSView {
 
     // MARK: Header and status line
 
+    private var crumbs: [(rect: CGRect, url: URL)] = []
+    /// The deepest folder on the current path, kept while you go up from it.
+    private lazy var trail: URL = dir
+
+    /// `dir` split into folders from the top, starting at ~ when it's inside home.
+    static func crumbs(for dir: URL) -> [(label: String, url: URL)] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        var out: [(String, URL)] = []
+        var url = dir.standardizedFileURL
+        while true {
+            if url.path == home { out.append(("~", url)); break }
+            if url.path == "/" { out.append(("/", url)); break }
+            out.append((url.lastPathComponent, url))
+            url = url.deletingLastPathComponent().standardizedFileURL
+        }
+        return out.reversed()
+    }
+
+    /// The folder just inside `parent` on the way to `deep`, so going up keeps your place.
+    static func child(of parent: URL, toward deep: URL) -> URL? {
+        var url = deep.standardizedFileURL
+        let top = parent.standardizedFileURL.path
+        while url.path != "/" {
+            let up = url.deletingLastPathComponent().standardizedFileURL
+            if up.path == top { return url }
+            url = up
+        }
+        return nil
+    }
+
+    /// Whether `inner` is a folder somewhere inside `outer` (or is it).
+    static func isInside(_ inner: URL, _ outer: URL) -> Bool {
+        let a = inner.standardizedFileURL.path, b = outer.standardizedFileURL.path
+        return a == b || a.hasPrefix(b == "/" ? "/" : b + "/")
+    }
+
+    override func resetCursorRects() {
+        for c in crumbs { addCursorRect(c.rect, cursor: .pointingHand) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if let c = crumbs.first(where: { $0.rect.contains(p) }) { load(c.url, select: Self.child(of: c.url, toward: trail)); return }
+        super.mouseDown(with: event)
+    }
+
+    /// The mouse's back button goes up a folder.
+    override func otherMouseDown(with event: NSEvent) {
+        if event.buttonNumber == 3 { up() } else { super.otherMouseDown(with: event) }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        let path = (dir.path as NSString).abbreviatingWithTildeInPath
-        (path as NSString).draw(at: CGPoint(x: pad, y: pad - 2), withAttributes: style.attrs(0.85, bold: true))
+        // The path as clickable crumbs: each parent folder takes you there.
+        crumbs = []
+        var x = pad
+        // Folders below this one that you came up from stay on the end, dimmer, to go forward again.
+        let parts = Self.crumbs(for: trail)
+        let here = parts.lastIndex { $0.url.standardizedFileURL.path == dir.standardizedFileURL.path } ?? parts.count - 1
+        for (n, part) in parts.enumerated() {
+            let alpha: CGFloat = n == here ? 0.9 : (n < here ? 0.5 : 0.28)
+            let text = NSAttributedString(string: part.label, attributes: style.attrs(alpha, bold: true))
+            text.draw(at: CGPoint(x: x, y: pad - 2))
+            let w = text.size().width
+            if n != here { crumbs.append((CGRect(x: x, y: pad - 4, width: w, height: 18), part.url)) }
+            x += w
+            if n < parts.count - 1 {
+                let sep = NSAttributedString(string: " / ", attributes: style.attrs(0.25, bold: true))
+                sep.draw(at: CGPoint(x: x, y: pad - 2))
+                x += sep.size().width
+            }
+        }
+        window?.invalidateCursorRects(for: self)
         let recents = shownRecents
         if !recents.isEmpty {
             let line = NSMutableAttributedString()
@@ -286,7 +355,7 @@ final class BrowserView: NSView {
         }
         left.draw(at: CGPoint(x: pad, y: y))
         let pos = list.rows.isEmpty ? "0/0" : "\(list.selected + 1)/\(list.rows.count)"
-        let hint = searching ? "enter keep · esc cancel · ^n ^p move" : "/ search · hjkl · gg G · ^d ^u"
+        let hint = searching ? "enter keep · esc cancel · ^n ^p move" : "h back · l open · / search · gg G"
         let right = NSMutableAttributedString(string: hint + "   ", attributes: style.attrs(0.25, small: true))
         right.append(NSAttributedString(string: pos, attributes: style.attrs(0.55)))
         right.draw(at: CGPoint(x: bounds.width - pad - right.size().width, y: y))
@@ -298,6 +367,7 @@ final class BrowserView: NSView {
     /// `select` if it's there.
     func load(_ folder: URL, select: URL?) {
         dir = folder
+        if !Self.isInside(trail, folder) { trail = folder }
         Recents.lastFolder = folder
         query = ""
         searching = false
@@ -350,7 +420,7 @@ final class BrowserView: NSView {
         if item.isFolder { load(item.url, select: nil) } else { viewer?.open([item.url], fromBrowser: true) }
     }
 
-    private func up() {
+    func up() {
         let parent = dir.deletingLastPathComponent()
         guard parent.path != dir.path else { return }
         load(parent, select: dir)
