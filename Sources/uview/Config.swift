@@ -159,7 +159,7 @@ struct Config: Equatable {
     var keys: [KeyChord: Action] = Config.defaultKeys
 
     static let defaultKeySpecs: [(Action, [String])] = [
-        (.prev, ["left", "h"]), (.next, ["right", "l"]), (.first, ["gg"]), (.last, ["G"]),
+        (.prev, ["left", "up", "h", "k"]), (.next, ["right", "down", "l", "j"]), (.first, ["gg"]), (.last, ["G"]),
         (.fit, ["0"]), (.actual, ["1"]), (.zoomIn, ["=", "+"]), (.zoomOut, ["-"]),
         (.fullscreen, ["f", "space", "enter"]), (.settings, [","]), (.browse, ["o", "esc"]), (.close, ["cmd+w"]),
         (.quit, ["cmd+q"]),
@@ -183,8 +183,8 @@ struct Config: Equatable {
         # One key or a list per action. Modifiers: cmd, ctrl, opt, shift (e.g. "cmd+w").
         # Letters keep their case ("G" is shift+g), and "gg" means g pressed twice.
         [keys]
-        prev = ["left", "h"]
-        next = ["right", "l"]
+        prev = ["left", "up", "h", "k"]
+        next = ["right", "down", "l", "j"]
         first = "gg"
         last = "G"
         fit = "0"
