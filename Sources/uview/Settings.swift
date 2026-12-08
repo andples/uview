@@ -250,11 +250,14 @@ final class SettingsOverlay: FlippedView, NSTextFieldDelegate {
 
     // MARK: Hex field
 
+    /// Set while the card fades out, so ending an edit doesn't pull focus back to it.
+    var closing = false
+
     func controlTextDidEndEditing(_ obj: Notification) {
         let text = hexField.stringValue.trimmingCharacters(in: .whitespaces)
         if let c = RGBA(hex: text) { viewer.writeSetting("background", "\"\(c.hex)\"") }
         hexField.stringValue = viewer.config.background.hex
-        window?.makeFirstResponder(self)
+        if !closing { window?.makeFirstResponder(self) }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {

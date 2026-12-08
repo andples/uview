@@ -37,7 +37,7 @@ struct RGBA: Equatable {
 enum Action: String, CaseIterable {
     case prev, next, first, last, fit, actual
     case zoomIn = "zoom_in", zoomOut = "zoom_out"
-    case fullscreen, settings, close, quit
+    case fullscreen, settings, browse, close, quit
 }
 
 struct KeyChord: Hashable {
@@ -51,19 +51,20 @@ struct KeyChord: Hashable {
     private static let named: [UInt16: String] = [
         53: "esc", 36: "enter", 76: "enter", 48: "tab", 49: "space", 51: "backspace",
         117: "delete", 123: "left", 124: "right", 125: "down", 126: "up",
-        115: "home", 119: "end", 116: "pageup", 121: "pagedown",
+        116: "pageup", 121: "pagedown",
     ]
 
-    /// "left", "q", "cmd+w", "shift+space" ...
+    /// "left", "q", "G", "cmd+w", "shift+space", or a sequence of plain keys like "gg".
+    /// Printable keys keep their case, so "g" and "G" are different keys.
     init?(_ spec: String) {
-        var s = spec.trimmingCharacters(in: .whitespaces).lowercased()
+        var s = spec.trimmingCharacters(in: .whitespaces)
         guard !s.isEmpty else { return nil }
         var key = ""
         if s.hasSuffix("+") { key = "+"; s.removeLast(); if s.hasSuffix("+") { s.removeLast() } }
         var parts = s.split(separator: "+").map(String.init)
         if key.isEmpty { guard let last = parts.popLast() else { return nil }; key = last }
         for p in parts {
-            switch p {
+            switch p.lowercased() {
             case "cmd", "command", "super": cmd = true
             case "ctrl", "control": ctrl = true
             case "opt", "option", "alt": opt = true
@@ -71,10 +72,21 @@ struct KeyChord: Hashable {
             default: return nil
             }
         }
-        self.key = Self.aliases[key] ?? key
-        // Shift is part of the character itself for printable keys ("+", "?").
+        let lower = key.lowercased()
+        if let alias = Self.aliases[lower] { key = alias } else if Self.named.values.contains(lower) { key = lower }
+        self.key = key
+        // Shift is part of the character itself for printable keys ("+", "?", "G").
         if !Self.named.values.contains(self.key) { shift = false }
+        if isSequence && (cmd || ctrl || opt) { return nil }
     }
+
+    init(key: String, cmd: Bool = false, ctrl: Bool = false, opt: Bool = false, shift: Bool = false) {
+        self.key = key; self.cmd = cmd; self.ctrl = ctrl; self.opt = opt; self.shift = shift
+    }
+
+    /// Two or more plain characters typed one after another, like "gg".
+    var isSequence: Bool { key.count > 1 && !isNamed }
+    var isNamed: Bool { Self.named.values.contains(key) }
 
     init?(event: NSEvent) {
         let m = event.modifierFlags
@@ -82,10 +94,36 @@ struct KeyChord: Hashable {
             key = name
             shift = m.contains(.shift)
         } else {
-            guard let c = event.charactersIgnoringModifiers?.lowercased(), !c.isEmpty else { return nil }
+            // charactersIgnoringModifiers keeps Shift, so shift+g arrives as "G".
+            guard var c = event.charactersIgnoringModifiers, !c.isEmpty else { return nil }
+            // With Cmd or Ctrl held, letters match their lower-case spec ("cmd+w").
+            if m.contains(.command) || m.contains(.control) { c = c.lowercased() }
             key = c
         }
         cmd = m.contains(.command); ctrl = m.contains(.control); opt = m.contains(.option)
+    }
+}
+
+/// Turns key presses into actions, holding plain characters that start a sequence like "gg".
+struct KeyMatcher {
+    private(set) var pending = ""
+
+    enum Result: Equatable { case action(Action), waiting, unbound }
+
+    mutating func feed(_ chord: KeyChord, _ keys: [KeyChord: Action]) -> Result {
+        if !chord.cmd, !chord.ctrl, !chord.opt, chord.key.count == 1, !chord.isNamed {
+            let typed = pending + chord.key
+            if typed.count > 1, let action = keys[KeyChord(key: typed)] {
+                pending = ""
+                return .action(action)
+            }
+            if keys.keys.contains(where: { $0.isSequence && $0.key.count > typed.count && $0.key.hasPrefix(typed) }) {
+                pending = typed
+                return .waiting
+            }
+        }
+        pending = ""
+        return keys[chord].map { .action($0) } ?? .unbound
     }
 }
 
@@ -99,9 +137,9 @@ struct Config: Equatable {
     var keys: [KeyChord: Action] = Config.defaultKeys
 
     static let defaultKeySpecs: [(Action, [String])] = [
-        (.prev, ["left"]), (.next, ["right"]), (.first, ["home"]), (.last, ["end"]),
+        (.prev, ["left", "h"]), (.next, ["right", "l"]), (.first, ["gg"]), (.last, ["G"]),
         (.fit, ["0"]), (.actual, ["1"]), (.zoomIn, ["=", "+"]), (.zoomOut, ["-"]),
-        (.fullscreen, ["f"]), (.settings, [","]), (.close, ["esc", "q", "cmd+w"]),
+        (.fullscreen, ["f"]), (.settings, [","]), (.browse, ["o"]), (.close, ["esc", "q", "cmd+w"]),
         (.quit, ["cmd+q"]),
     ]
     static let defaultKeys: [KeyChord: Action] = {
@@ -121,17 +159,19 @@ struct Config: Equatable {
         prefetch = 1             # images decoded ahead on each side
 
         # One key or a list per action. Modifiers: cmd, ctrl, opt, shift (e.g. "cmd+w").
+        # Letters keep their case ("G" is shift+g), and "gg" means g pressed twice.
         [keys]
-        prev = "left"
-        next = "right"
-        first = "home"
-        last = "end"
+        prev = ["left", "h"]
+        next = ["right", "l"]
+        first = "gg"
+        last = "G"
         fit = "0"
         actual = "1"
         zoom_in = ["=", "+"]
         zoom_out = "-"
         fullscreen = "f"
         settings = ","
+        browse = "o"
         close = ["esc", "q", "cmd+w"]
         quit = "cmd+q"
 
@@ -159,6 +199,7 @@ struct Config: Equatable {
             }
             if section == "keys" {
                 guard let action = Action(rawValue: key) else { bad("unknown action \(key)"); continue }
+                guard !value.strings.isEmpty else { bad("keys are strings, like \(key) = \"x\""); continue }
                 let chords = value.strings.compactMap { KeyChord($0) }
                 if chords.count != value.strings.count { bad("unknown key in \(key)") }
                 // An action listed in the file replaces its default keys.
@@ -238,7 +279,7 @@ enum TOML {
             }
             return .array(items)
         }
-        if let d = Double(s.replacingOccurrences(of: "_", with: "")) { return .number(d) }
+        if let d = Double(s.replacingOccurrences(of: "_", with: "")), d.isFinite, abs(d) < 1e9 { return .number(d) }
         return nil
     }
 }
@@ -269,6 +310,11 @@ final class ConfigFile {
         ensureExists()
         let target = url.resolvingSymlinksInPath()
         guard let text = try? String(contentsOf: target, encoding: .utf8) else { return }
+        try? setting(key, to: literal, in: text).write(to: target, atomically: true, encoding: .utf8)
+    }
+
+    /// `text` with one top-level setting changed, or added before the first section.
+    static func setting(_ key: String, to literal: String, in text: String) -> String {
         var lines = text.components(separatedBy: "\n")
         var firstSection = lines.count
         var done = false
@@ -293,7 +339,7 @@ final class ConfigFile {
                     || (at == firstSection && lines[at - 1].hasPrefix("#")) { at -= 1 }
             lines.insert("\(key) = \(literal)", at: at)
         }
-        try? lines.joined(separator: "\n").write(to: target, atomically: true, encoding: .utf8)
+        return lines.joined(separator: "\n")
     }
 
     // MARK: Watching

@@ -38,14 +38,20 @@ let imageTypes: [UTType] = [
 // NSWorkspace.setDefaultApplication it doesn't ask the user to confirm every type.
 func setDefaultViewer(_ app: URL) {
     guard let id = Bundle(url: app)?.bundleIdentifier else { fail("no bundle id in \(app.path)") }
+    // The handler is set by bundle id, so make sure macOS knows this copy of the app.
+    LSRegisterURL(app as CFURL, true)
     var changed = 0
     for type in imageTypes {
         let status = LSSetDefaultRoleHandlerForContentType(type.identifier as CFString, .all, id as CFString)
-        if status == noErr { changed += 1 }
+        if status == noErr { if type != .image { changed += 1 } }
         // public.image is abstract and macOS may refuse it; the concrete types are what count.
         else if type != .image { FileHandle.standardError.write(Data("uview: \(type.identifier): error \(status)\n".utf8)) }
     }
     if changed == 0 { fail("macOS refused every image type") }
+    let now = NSWorkspace.shared.urlForApplication(toOpen: .png)
+    if now?.resolvingSymlinksInPath().path != app.resolvingSymlinksInPath().path {
+        fail("PNGs still open with \(now?.path ?? "nothing"); another copy of the app may be registered")
+    }
     print("Images now open with \(app.deletingPathExtension().lastPathComponent).")
 }
 
@@ -87,11 +93,11 @@ func runApp(_ urls: [URL]) -> Never {
 }
 
 var args = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
-// LaunchServices starts the app with no arguments and no terminal.
-if args.isEmpty && isatty(STDIN_FILENO) == 0 { runApp([]) }
-
 var foreground = false
 if args.first == "--foreground" { foreground = true; args.removeFirst() }
+// LaunchServices (Dock, Finder, Spotlight) starts the app with no arguments, as a child of
+// launchd; a script or a shell running plain `uview` gets the usage instead.
+if args.isEmpty && (getppid() == 1 || foreground) { runApp([]) }
 
 switch args.first {
 case nil, "--help", "-h", "help":

@@ -1,0 +1,787 @@
+import AppKit
+import ImageIO
+
+/// Recently viewed folders, newest first, and the folder the browser last showed.
+/// UVIEW_DEFAULTS names another defaults suite, so test runs leave the real list alone.
+enum Recents {
+    static let defaults: UserDefaults = {
+        if let s = ProcessInfo.processInfo.environment["UVIEW_DEFAULTS"], !s.isEmpty,
+           let d = UserDefaults(suiteName: s) { return d }
+        return .standard
+    }()
+    private static let key = "recentFolders"
+    private static let lastKey = "lastFolder"
+    static let limit = 9
+
+    static var folders: [URL] {
+        (defaults.stringArray(forKey: key) ?? []).map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+
+    static func add(_ dir: URL) {
+        var list = defaults.stringArray(forKey: key) ?? []
+        list.removeAll { $0 == dir.path }
+        list.insert(dir.path, at: 0)
+        defaults.set(Array(list.prefix(limit)), forKey: key)
+    }
+
+    static var lastFolder: URL? {
+        get { defaults.string(forKey: lastKey).map { URL(fileURLWithPath: $0, isDirectory: true) } }
+        set { defaults.set(newValue?.path, forKey: lastKey) }
+    }
+
+    /// Where the browser opens: the last folder browsed, else the latest recent, else ~/Pictures.
+    static var startFolder: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let candidates: [URL?] = [lastFolder, folders.first, home.appendingPathComponent("Pictures")]
+        for candidate in candidates {
+            if let c = candidate, FileList.isDirectory(c) { return c }
+        }
+        return home
+    }
+}
+
+struct BrowserItem: Equatable {
+    let url: URL
+    let isFolder: Bool
+    var size = 0
+    var modified: Date?
+
+    var name: String { url.lastPathComponent }
+
+    /// Subfolders first, then images, each in Finder's name order. nil if the folder can't be read.
+    static func list(_ dir: URL) -> [BrowserItem]? {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .contentModificationDateKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return nil }
+        var folders: [BrowserItem] = [], images: [BrowserItem] = []
+        for u in urls {
+            let v = try? u.resourceValues(forKeys: Set(keys))
+            if v?.isDirectory == true {
+                if v?.isPackage != true {
+                    folders.append(BrowserItem(url: u, isFolder: true, modified: v?.contentModificationDate))
+                }
+            } else if FileList.isImage(u) {
+                images.append(BrowserItem(url: u, isFolder: false, size: v?.fileSize ?? 0,
+                                          modified: v?.contentModificationDate))
+            }
+        }
+        let byName: (BrowserItem, BrowserItem) -> Bool = {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        return folders.sorted(by: byName) + images.sorted(by: byName)
+    }
+}
+
+/// fzf-style matching: the query's characters in order, not necessarily together.
+/// Smart case: a query with a capital letter matches case exactly. Accents are ignored.
+enum Fuzzy {
+    struct Match: Equatable { let score: Int; let positions: [Int] }
+
+    static func match(_ query: String, _ name: String) -> Match? {
+        if query.isEmpty { return Match(score: 0, positions: []) }
+        let exact = query.contains { $0.isUppercase }
+        let options: String.CompareOptions = exact ? [.diacriticInsensitive] : [.diacriticInsensitive, .caseInsensitive]
+        // Fold one Character at a time, so positions still index the original name.
+        func fold(_ c: Character) -> Character { String(c).folding(options: options, locale: nil).first ?? c }
+        let q = query.map(fold)
+        let original = Array(name)
+        let n = original.map(fold)
+
+        func isWordStart(_ i: Int) -> Bool {
+            if i == 0 { return true }
+            let prev = original[i - 1], c = original[i]
+            return (!prev.isLetter && !prev.isNumber) || (prev.isLowercase && c.isUppercase)
+                || (prev.isLetter && c.isNumber)
+        }
+
+        // Prefer the query as one piece: the first run that starts a word, else the first run.
+        if q.count <= n.count {
+            var best: Int?
+            for i in 0...(n.count - q.count) where Array(n[i..<(i + q.count)]) == q {
+                if best == nil { best = i }
+                if isWordStart(i) { best = i; break }
+            }
+            if let i = best {
+                let score = 1000 + (i == 0 ? 200 : 0) + (isWordStart(i) ? 100 : 0) - i - (n.count - q.count) / 4
+                return Match(score: score, positions: Array(i..<(i + q.count)))
+            }
+        }
+
+        // Otherwise in order, taking a later word start over an earlier mid-word character.
+        func fits(_ rest: ArraySlice<Character>, after i: Int) -> Bool {
+            var at = i + 1
+            for ch in rest {
+                guard let f = (at..<n.count).first(where: { n[$0] == ch }) else { return false }
+                at = f + 1
+            }
+            return true
+        }
+        var positions: [Int] = []
+        var from = 0
+        for (k, ch) in q.enumerated() {
+            guard let first = (from..<n.count).first(where: { n[$0] == ch }) else { return nil }
+            var pick = first
+            if !(k > 0 && positions.last == first - 1) && !isWordStart(first) {
+                if let ws = (first..<n.count).first(where: { n[$0] == ch && isWordStart($0) }),
+                   fits(q[(k + 1)...], after: ws) { pick = ws }
+            }
+            positions.append(pick)
+            from = pick + 1
+        }
+        var score = 0
+        for (k, p) in positions.enumerated() {
+            if isWordStart(p) { score += 8 }
+            if k > 0 && positions[k - 1] == p - 1 { score += 5 } else if k > 0 { score -= min(5, p - positions[k - 1] - 1) }
+        }
+        if positions.first == 0 { score += 10 }
+        return Match(score: score, positions: positions)
+    }
+}
+
+enum Format {
+    static func size(_ bytes: Int) -> String {
+        let units = ["B", "K", "M", "G", "T"]
+        var v = Double(bytes), u = 0
+        while v >= 1024 && u < units.count - 1 { v /= 1024; u += 1 }
+        if u == 0 { return "\(bytes)B" }
+        return v < 10 ? String(format: "%.1f%@", v, units[u]) : String(format: "%.0f%@", v, units[u])
+    }
+
+    private static let day: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+    private static let minute: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    static func date(_ d: Date?, time: Bool = false) -> String {
+        guard let d else { return "" }
+        return (time ? minute : day).string(from: d)
+    }
+
+    static func dims(_ s: CGSize?) -> String {
+        guard let s, s.width > 0 else { return "" }
+        return "\(Int(s.width))×\(Int(s.height))"
+    }
+}
+
+/// A plain text link, used for the Finder fallback.
+final class TextLink: NSButton {
+    var onClick: (() -> Void)?
+
+    init(_ title: String) {
+        super.init(frame: .zero)
+        self.title = title
+        isBordered = false
+        target = self
+        action = #selector(clicked)
+        focusRingType = .none
+        setButtonType(.momentaryChange)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func style(_ color: NSColor, font: NSFont) {
+        attributedTitle = NSAttributedString(string: title, attributes: [.foregroundColor: color, .font: font])
+    }
+
+    @objc private func clicked() { onClick?() }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// Shared look: one monospaced font, and the foreground at a few strengths.
+struct BrowserStyle {
+    var fg: NSColor = .white
+    let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    let bold = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+    let small = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    let row: CGFloat = 20
+    var charWidth: CGFloat { ("0" as NSString).size(withAttributes: [.font: font]).width }
+
+    func attrs(_ alpha: CGFloat, bold isBold: Bool = false, small isSmall: Bool = false) -> [NSAttributedString.Key: Any] {
+        [.font: isSmall ? small : (isBold ? bold : font), .foregroundColor: fg.withAlphaComponent(alpha)]
+    }
+}
+
+/// uview's own file browser, laid out like a terminal file manager: a dense list on the left,
+/// a large preview on the right, a status line at the bottom, and vim keys with `/` search.
+final class BrowserView: NSView {
+    weak var viewer: Viewer?
+    private(set) var dir: URL
+    private(set) var items: [BrowserItem] = []
+    var style = BrowserStyle()
+
+    private let finder = TextLink("o finder")
+    private let scroll = NSScrollView()
+    let list = ListView()
+    let preview = PreviewView()
+    private var pendingG = false
+    private var loadGeneration = 0
+    private var listed = true
+
+    // Search
+    private(set) var query = ""
+    private(set) var searching = false
+    private var beforeSearch: URL?
+
+    private let pad: CGFloat = 18
+    private var listWidth: CGFloat { min(620, max(340, bounds.width * 0.4)) }
+    private var headerHeight: CGFloat { shownRecents.isEmpty ? 26 : 44 }
+
+    init(viewer: Viewer, dir: URL, select: URL? = nil) {
+        self.viewer = viewer
+        self.dir = dir
+        super.init(frame: .zero)
+        autoresizingMask = [.width, .height]
+        finder.onClick = { [weak self] in
+            guard let self else { return }
+            self.viewer?.chooseWithFinder(from: self.dir)
+        }
+        scroll.documentView = list
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
+                                               name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        list.browser = self
+        preview.browser = self
+        for v in [finder, scroll, preview] as [NSView] { addSubview(v) }
+        restyle()
+        load(dir, select: select)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    override var acceptsFirstResponder: Bool { true }
+    override var isFlipped: Bool { true }
+
+    func restyle() {
+        style.fg = (viewer?.config.background.luminance ?? 0) > 0.5 ? .black : .white
+        list.style = style
+        preview.style = style
+        finder.style(style.fg.withAlphaComponent(0.4), font: style.small)
+        needsDisplay = true
+        list.needsDisplay = true
+        preview.needsDisplay = true
+    }
+
+    override func layout() {
+        super.layout()
+        finder.sizeToFit()
+        finder.frame.origin = CGPoint(x: bounds.width - pad - finder.frame.width, y: pad - 3)
+        let top = pad + headerHeight
+        let bottom = bounds.height - pad - style.row
+        scroll.frame = CGRect(x: pad - 6, y: top, width: listWidth, height: max(0, bottom - top - 6))
+        preview.frame = CGRect(x: scroll.frame.maxX + 24, y: top,
+                               width: max(0, bounds.width - scroll.frame.maxX - 24 - pad), height: max(0, bottom - top - 6))
+        list.relayout(width: scroll.contentSize.width)
+    }
+
+    // MARK: Header and status line
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = (dir.path as NSString).abbreviatingWithTildeInPath
+        (path as NSString).draw(at: CGPoint(x: pad, y: pad - 2), withAttributes: style.attrs(0.85, bold: true))
+        let recents = shownRecents
+        if !recents.isEmpty {
+            let line = NSMutableAttributedString()
+            for (n, url) in recents.enumerated() {
+                line.append(NSAttributedString(string: "\(n + 1)", attributes: style.attrs(0.7, small: true)))
+                line.append(NSAttributedString(string: " \(url.lastPathComponent)   ", attributes: style.attrs(0.4, small: true)))
+            }
+            line.draw(at: CGPoint(x: pad, y: pad + 19))
+        }
+
+        let y = bounds.height - pad - style.row + 3
+        let left = NSMutableAttributedString()
+        if searching || !query.isEmpty {
+            left.append(NSAttributedString(string: "/", attributes: style.attrs(0.5)))
+            left.append(NSAttributedString(string: query, attributes: style.attrs(0.95)))
+            if searching { left.append(NSAttributedString(string: "▏", attributes: style.attrs(0.8))) }
+            let n = list.rows.count
+            left.append(NSAttributedString(string: "   \(n) match\(n == 1 ? "" : "es")", attributes: style.attrs(0.4)))
+        } else if !listed {
+            left.append(NSAttributedString(string: "can't read this folder", attributes: style.attrs(0.5)))
+        } else {
+            let folders = items.filter(\.isFolder).count, images = items.count - folders
+            left.append(NSAttributedString(
+                string: "\(folders) folder\(folders == 1 ? "" : "s")  \(images) image\(images == 1 ? "" : "s")",
+                attributes: style.attrs(0.4)))
+        }
+        left.draw(at: CGPoint(x: pad, y: y))
+        let pos = list.rows.isEmpty ? "0/0" : "\(list.selected + 1)/\(list.rows.count)"
+        let hint = searching ? "enter keep · esc cancel · ^n ^p move" : "/ search · hjkl · gg G · ^d ^u"
+        let right = NSMutableAttributedString(string: hint + "   ", attributes: style.attrs(0.25, small: true))
+        right.append(NSAttributedString(string: pos, attributes: style.attrs(0.55)))
+        right.draw(at: CGPoint(x: bounds.width - pad - right.size().width, y: y))
+    }
+
+    // MARK: Folders
+
+    /// Lists `folder` off the main thread (a big or slow folder never blocks), then selects
+    /// `select` if it's there.
+    func load(_ folder: URL, select: URL?) {
+        dir = folder
+        Recents.lastFolder = folder
+        query = ""
+        searching = false
+        loadGeneration += 1
+        let gen = loadGeneration
+        needsLayout = true
+        needsDisplay = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let listed = BrowserItem.list(folder)
+            DispatchQueue.main.async {
+                guard let self, gen == self.loadGeneration else { return }
+                self.listed = listed != nil
+                self.items = listed ?? []
+                self.refilter(keep: select)
+            }
+        }
+    }
+
+    /// Rebuilds the shown rows from the query, keeping `keep` selected if it's still there,
+    /// otherwise the best match.
+    private func refilter(keep: URL?) {
+        var rows: [ListView.Row] = []
+        for (i, item) in items.enumerated() {
+            if let m = Fuzzy.match(query, item.name) { rows.append(ListView.Row(index: i, match: m)) }
+        }
+        if !query.isEmpty {
+            rows.sort { $0.match.score != $1.match.score ? $0.match.score > $1.match.score : $0.index < $1.index }
+        }
+        let at = keep.flatMap { k in rows.firstIndex { items[$0.index].url == k } } ?? 0
+        list.set(rows, selected: at)
+        selectionChanged()
+    }
+
+    var selectedItem: BrowserItem? {
+        list.rows.indices.contains(list.selected) ? items[list.rows[list.selected].index] : nil
+    }
+
+    func selectionChanged() {
+        preview.show(selectedItem, neighbours: [list.selected + 1, list.selected - 1].compactMap {
+            list.rows.indices.contains($0) ? items[list.rows[$0].index] : nil
+        })
+        needsDisplay = true
+    }
+
+    /// The recent folders other than this one; 1–9 pick from this list.
+    private var shownRecents: [URL] { Recents.folders.filter { $0.path != dir.path } }
+
+    func openSelected() {
+        guard let item = selectedItem else { return }
+        if item.isFolder { load(item.url, select: nil) } else { viewer?.open([item.url], fromBrowser: true) }
+    }
+
+    private func up() {
+        let parent = dir.deletingLastPathComponent()
+        guard parent.path != dir.path else { return }
+        load(parent, select: dir)
+    }
+
+    @objc private func scrolled() { list.visibleChanged() }
+
+    // MARK: Keys
+
+    override func keyDown(with event: NSEvent) {
+        let m = event.modifierFlags.intersection([.command, .control, .option])
+        let chars = event.charactersIgnoringModifiers ?? ""
+        if searching { searchKey(event, m, chars); return }
+        if m.contains(.command) || m.contains(.option) { super.keyDown(with: event); return }
+        let wasG = pendingG
+        pendingG = false
+        if m == .control {
+            let half = max(1, list.visibleRows / 2)
+            switch chars {
+            case "d": list.move(by: half)
+            case "u": list.move(by: -half)
+            case "f": list.move(by: list.visibleRows)
+            case "b": list.move(by: -list.visibleRows)
+            case "n", "j": list.move(by: 1)
+            case "p", "k": list.move(by: -1)
+            default: super.keyDown(with: event)
+            }
+            return
+        }
+        switch (event.keyCode, chars) {
+        case (_, "g"): if wasG { list.select(0) } else { pendingG = true }
+        case (125, _), (_, "j"): list.move(by: 1)
+        case (126, _), (_, "k"): list.move(by: -1)
+        case (_, "G"): list.select(list.rows.count - 1)
+        case (36, _), (76, _), (124, _), (_, "l"): openSelected()
+        case (123, _), (51, _), (_, "h"), (_, "-"): up()
+        case (_, "/"): startSearch()
+        case (53, _):
+            if !query.isEmpty {
+                let keep = selectedItem?.url
+                query = ""
+                refilter(keep: keep)
+            } else {
+                viewer?.close()
+            }
+        case (_, "q"): viewer?.close()
+        case (_, "~"): load(FileManager.default.homeDirectoryForCurrentUser, select: nil)
+        case (_, "o"): viewer?.chooseWithFinder(from: dir)
+        case (_, ","): viewer?.perform(.settings)
+        case (_, let c) where c.count == 1 && ("1"..."9").contains(c):
+            let n = Int(c)! - 1
+            if shownRecents.indices.contains(n) { load(shownRecents[n], select: nil) }
+        default: super.keyDown(with: event)
+        }
+    }
+
+    private func startSearch() {
+        beforeSearch = selectedItem?.url
+        searching = true
+        needsDisplay = true
+    }
+
+    private func searchKey(_ event: NSEvent, _ m: NSEvent.ModifierFlags, _ chars: String) {
+        defer { needsDisplay = true }
+        if m == .control {
+            switch chars {
+            case "n", "j": list.move(by: 1)
+            case "p", "k": list.move(by: -1)
+            case "u": query = ""; refilter(keep: nil)
+            case "w":
+                var q = query
+                while q.last == " " { q.removeLast() }
+                while let c = q.last, c.isLetter || c.isNumber { q.removeLast() }
+                if q == query, !q.isEmpty { q.removeLast() }
+                query = q
+                refilter(keep: nil)
+            default: break
+            }
+            return
+        }
+        guard !m.contains(.command), !m.contains(.option) else { return }
+        switch event.keyCode {
+        case 53:   // esc: back to how it was
+            searching = false
+            query = ""
+            refilter(keep: beforeSearch)
+        case 36, 76:   // enter: keep the filter; a single match opens straight away
+            searching = false
+            if list.rows.count == 1 { openSelected() }
+        case 51:
+            if query.isEmpty { searching = false } else { query.removeLast(); refilter(keep: nil) }
+        case 125: list.move(by: 1)
+        case 126: list.move(by: -1)
+        default:
+            guard let c = event.characters, !c.isEmpty,
+                  c.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return }
+            query += c
+            refilter(keep: nil)
+        }
+    }
+
+    /// For the snapshot hooks: type a search as if from the keyboard.
+    func typeSearch(_ text: String) {
+        startSearch()
+        query = text
+        refilter(keep: nil)
+        searching = false
+    }
+}
+
+/// The file list. Draws only the rows on screen; image sizes are read lazily from file headers.
+final class ListView: NSView {
+    struct Row { let index: Int; let match: Fuzzy.Match }
+
+    weak var browser: BrowserView?
+    var style = BrowserStyle()
+    private(set) var rows: [Row] = []
+    private(set) var selected = 0
+
+    private var dims: [URL: CGSize] = [:]
+    private var pending: [URL: Operation] = [:]
+    private static let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 3
+        q.qualityOfService = .utility
+        return q
+    }()
+
+    override var isFlipped: Bool { true }
+
+    var visibleRows: Int { max(1, Int(visibleRect.height / style.row)) }
+
+    func set(_ new: [Row], selected at: Int) {
+        rows = new
+        selected = new.isEmpty ? 0 : min(max(0, at), new.count - 1)
+        relayout(width: frame.width)
+        scrollToSelection()
+        needsDisplay = true
+    }
+
+    func relayout(width: CGFloat) {
+        let h = max(CGFloat(rows.count) * style.row, superview?.bounds.height ?? 0)
+        if frame.size != CGSize(width: width, height: h) { setFrameSize(CGSize(width: width, height: h)) }
+        needsDisplay = true
+    }
+
+    private func rect(_ i: Int) -> CGRect { CGRect(x: 0, y: CGFloat(i) * style.row, width: bounds.width, height: style.row) }
+
+    func select(_ i: Int) {
+        guard !rows.isEmpty else { return }
+        let new = min(max(0, i), rows.count - 1)
+        guard new != selected else { return }
+        setNeedsDisplay(rect(selected))
+        selected = new
+        setNeedsDisplay(rect(selected))
+        scrollToSelection()
+        browser?.selectionChanged()
+    }
+
+    func move(by d: Int) { select(selected + d) }
+
+    func scrollToSelection() {
+        guard rows.indices.contains(selected) else { scroll(.zero); return }
+        // Keep a few rows of context above and below, like vim's scrolloff.
+        scrollToVisible(rect(selected).insetBy(dx: 0, dy: -style.row * 3))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(browser)
+        let i = Int(convert(event.locationInWindow, from: nil).y / style.row)
+        guard rows.indices.contains(i) else { return }
+        select(i)
+        if event.clickCount == 2 { browser?.openSelected() }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func visibleChanged() {
+        guard let items = browser?.items else { return }
+        let r = visibleRect
+        let range = max(0, Int(r.minY / style.row))..<max(0, Int(r.maxY / style.row) + 1)
+        let keep = Set(range.compactMap { rows.indices.contains($0) ? items[rows[$0].index].url : nil })
+        for (url, op) in pending where !keep.contains(url) { op.cancel(); pending[url] = nil }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let items = browser?.items else { return }
+        let cw = style.charWidth
+        // Columns from the right: date, file size, pixel size; dropped when the list is narrow.
+        let dateW = cw * 10, sizeW = cw * 6, dimsW = cw * 11, gap = cw * 2
+        let showDate = bounds.width > cw * 64, showDims = bounds.width > cw * 44
+        var right = bounds.width - 8
+        let dateX = right - dateW
+        if showDate { right = dateX - gap }
+        let sizeX = right - sizeW
+        right = sizeX - gap
+        let dimsX = right - dimsW
+        if showDims { right = dimsX - gap }
+        let nameW = right - 8
+
+        let first = max(0, Int(dirtyRect.minY / style.row)), last = min(rows.count, Int(dirtyRect.maxY / style.row) + 1)
+        guard first < last else { return }
+        let rightPara = NSMutableParagraphStyle()
+        rightPara.alignment = .right
+        let namePara = NSMutableParagraphStyle()
+        namePara.lineBreakMode = .byTruncatingMiddle
+        for i in first..<last {
+            let r = rect(i)
+            let item = items[rows[i].index]
+            if i == selected {
+                style.fg.withAlphaComponent(0.12).setFill()
+                NSBezierPath(roundedRect: r, xRadius: 4, yRadius: 4).fill()
+            }
+            let ty = r.minY + 2
+            let name = NSMutableAttributedString(string: item.name + (item.isFolder ? "/" : ""),
+                                                 attributes: style.attrs(item.isFolder ? 0.95 : 0.78, bold: item.isFolder))
+            // Positions count Characters; map them to UTF-16 ranges for the attributed string.
+            let chars = Array(item.name)
+            var offsets: [Int] = []
+            var o = 0
+            for c in chars { offsets.append(o); o += c.utf16.count }
+            for p in rows[i].match.positions where p < chars.count {
+                name.addAttributes([.foregroundColor: style.fg, .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                    .font: style.bold], range: NSRange(location: offsets[p], length: chars[p].utf16.count))
+            }
+            name.addAttribute(.paragraphStyle, value: namePara, range: NSRange(location: 0, length: name.length))
+            name.draw(with: CGRect(x: 8, y: ty, width: nameW, height: style.row), options: [.usesLineFragmentOrigin])
+
+            func col(_ s: String, _ x: CGFloat, _ w: CGFloat, _ a: CGFloat) {
+                var at = style.attrs(a)
+                at[.paragraphStyle] = rightPara
+                (s as NSString).draw(with: CGRect(x: x, y: ty, width: w, height: style.row),
+                                     options: [.usesLineFragmentOrigin], attributes: at)
+            }
+            if showDate { col(Format.date(item.modified), dateX, dateW, 0.32) }
+            if !item.isFolder {
+                col(Format.size(item.size), sizeX, sizeW, 0.45)
+                if showDims { col(Format.dims(dimensions(item.url)), dimsX, dimsW, 0.45) }
+            }
+        }
+    }
+
+    /// The image's pixel size, read from its header in the background; nil until then.
+    private func dimensions(_ url: URL) -> CGSize? {
+        if let d = dims[url] { return d }
+        guard pending[url] == nil else { return nil }
+        let op = BlockOperation()
+        op.addExecutionBlock { [weak self, weak op] in
+            guard let op, !op.isCancelled else { return }
+            let size = Self.headerSize(url)
+            DispatchQueue.main.async {
+                guard let self, self.pending[url] === op else { return }
+                self.pending[url] = nil
+                self.dims[url] = size ?? .zero
+                if let i = self.rows.firstIndex(where: { self.browser?.items[$0.index].url == url }) {
+                    self.setNeedsDisplay(self.rect(i))
+                }
+            }
+        }
+        pending[url] = op
+        Self.queue.addOperation(op)
+        return nil
+    }
+
+    static func headerSize(_ url: URL) -> CGSize? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = p[kCGImagePropertyPixelWidth] as? Int, let h = p[kCGImagePropertyPixelHeight] as? Int
+        else { return nil }
+        let o = p[kCGImagePropertyOrientation] as? Int ?? 1
+        return o >= 5 ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+    }
+}
+
+/// The large preview of the selected image, with its details underneath. A folder shows
+/// what's in it instead.
+final class PreviewView: NSView {
+    weak var browser: BrowserView?
+    var style = BrowserStyle()
+    private var item: BrowserItem?
+    private var decoded: Decoded?
+    private var folderList: [BrowserItem]?
+    private var generation = 0
+
+    private let cache = NSCache<NSURL, Decoded>()
+    private var pending: [URL: Operation] = [:]
+    private static let queue: OperationQueue = {
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+
+    override var isFlipped: Bool { true }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        cache.countLimit = 24
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var maxPixel: Int {
+        Int(max(bounds.width, bounds.height, 400) * (window?.backingScaleFactor ?? 2))
+    }
+
+    func show(_ new: BrowserItem?, neighbours: [BrowserItem]) {
+        item = new
+        generation += 1
+        let gen = generation
+        decoded = nil
+        folderList = nil
+        let wanted = Set(([new].compactMap { $0 } + neighbours).filter { !$0.isFolder }.map(\.url))
+        for (url, op) in pending where !wanted.contains(url) { op.cancel(); pending[url] = nil }
+        if let new {
+            if new.isFolder {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let inside = BrowserItem.list(new.url) ?? []
+                    DispatchQueue.main.async {
+                        guard let self, gen == self.generation else { return }
+                        self.folderList = inside
+                        self.needsDisplay = true
+                    }
+                }
+            } else {
+                decoded = cache.object(forKey: new.url as NSURL)
+                if decoded == nil { request(new.url) }
+            }
+        }
+        for n in neighbours where !n.isFolder && cache.object(forKey: n.url as NSURL) == nil { request(n.url) }
+        needsDisplay = true
+    }
+
+    private func request(_ url: URL) {
+        guard pending[url] == nil else { return }
+        let px = maxPixel
+        let op = BlockOperation()
+        op.addExecutionBlock { [weak self, weak op] in
+            guard let op, !op.isCancelled else { return }
+            let d = Decoded.decode(url, maxPixel: px)
+            DispatchQueue.main.async {
+                guard let self, self.pending[url] === op else { return }
+                self.pending[url] = nil
+                if let d { self.cache.setObject(d, forKey: url as NSURL) }
+                if self.item?.url == url { self.decoded = d; self.needsDisplay = true }
+            }
+        }
+        op.queuePriority = item?.url == url ? .veryHigh : .normal
+        pending[url] = op
+        Self.queue.addOperation(op)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let item else { return }
+        let infoH: CGFloat = 42
+
+        if item.isFolder {
+            var y: CGFloat = 2
+            let entries = folderList ?? []
+            if folderList != nil && entries.isEmpty {
+                ("empty" as NSString).draw(at: CGPoint(x: 0, y: y), withAttributes: style.attrs(0.35))
+            }
+            for e in entries {
+                guard y + style.row <= bounds.height else { break }
+                (e.name + (e.isFolder ? "/" : "") as NSString).draw(
+                    at: CGPoint(x: 0, y: y), withAttributes: style.attrs(e.isFolder ? 0.6 : 0.42, bold: e.isFolder))
+                y += style.row
+            }
+            return
+        }
+
+        let area = CGRect(x: 0, y: 0, width: bounds.width, height: max(0, bounds.height - infoH))
+        if let d = decoded {
+            let img = d.image
+            let px = CGSize(width: img.width, height: img.height)
+            let backing = window?.backingScaleFactor ?? 2
+            let fit = min(area.width / px.width, area.height / px.height)
+            // Small images (pixel art, icons) scale up by whole screen pixels and stay sharp.
+            let small = max(d.nativeSize.width, d.nativeSize.height) <= 512
+            var s = fit
+            if small, fit * backing >= 1 { s = floor(fit * backing) / backing }
+            let size = CGSize(width: px.width * s, height: px.height * s)
+            let r = CGRect(x: area.minX + (area.width - size.width) / 2, y: area.minY + (area.height - size.height) / 2,
+                           width: size.width, height: size.height)
+            NSGraphicsContext.current?.imageInterpolation = small ? .none : .high
+            NSImage(cgImage: img, size: size).draw(in: r, from: .zero, operation: .sourceOver, fraction: 1,
+                                                   respectFlipped: true, hints: nil)
+        }
+
+        let details = [Format.dims(decoded?.nativeSize), Format.size(item.size), item.url.pathExtension.uppercased(),
+                       Format.date(item.modified, time: true)]
+            .filter { !$0.isEmpty }.joined(separator: "   ")
+        (details as NSString).draw(at: CGPoint(x: 0, y: bounds.height - infoH + 8), withAttributes: style.attrs(0.6))
+        let para = NSMutableParagraphStyle()
+        para.lineBreakMode = .byTruncatingHead
+        var a = style.attrs(0.3, small: true)
+        a[.paragraphStyle] = para
+        ((item.url.path as NSString).abbreviatingWithTildeInPath as NSString).draw(
+            with: CGRect(x: 0, y: bounds.height - infoH + 25, width: bounds.width, height: 16),
+            options: [.usesLineFragmentOrigin], attributes: a)
+    }
+}

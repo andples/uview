@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = makeMenu()
+        viewer.onChooseFiles = { [weak self] dir in self?.openPanel(from: dir) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -30,7 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Launched bare (Finder double-click): files from an open event arrive just after
             // launch, so only ask for one when nothing came.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [self] in
-                if !opened { chooseFiles() }
+                if !opened { viewer.showBrowser() }
             }
         }
     }
@@ -41,16 +42,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if !viewer.hasWindow { chooseFiles() }
+        if !viewer.hasWindow { viewer.showBrowser() }
         return false
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    @objc func chooseFiles() {
+    @objc func chooseFiles() { openPanel(from: nil) }
+
+    /// The system file panel, for anyone who'd rather use it than uview's own browser.
+    func openPanel(from dir: URL?) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
+        panel.directoryURL = dir
         panel.allowedContentTypes = [.image, .folder]
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true

@@ -42,6 +42,12 @@ final class Viewer: NSObject, NSWindowDelegate {
     private let canvas = CanvasView()
     private var controls: Controls!
     private var settings: SettingsOverlay?
+    private var browser: BrowserView?
+    /// The image was opened from the browser, so closing it goes back there.
+    private var fromBrowser = false
+    private var matcher = KeyMatcher()
+    /// Opens the system file panel; set by the app delegate.
+    var onChooseFiles: ((URL?) -> Void)?
     private var watcher: ConfigFile?
     private var firstFrame: (() -> Void)?
     private var openedAt: TimeInterval?
@@ -62,7 +68,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         controls.fade = TimeInterval(cfg.controlsFadeMs) / 1000
         root.onPointer = { [weak self] p in
             guard let self else { return }
-            self.controls.pointer(at: self.settings == nil ? p : nil)
+            self.controls.pointer(at: self.settings == nil && self.browser == nil ? p : nil)
         }
         store.countLimit = 2 * cfg.prefetch + 5
         watcher = ConfigFile { [weak self] in self?.apply(ConfigFile.load().0) }
@@ -72,8 +78,12 @@ final class Viewer: NSObject, NSWindowDelegate {
 
     // MARK: Opening
 
-    func open(_ urls: [URL]) {
+    func open(_ urls: [URL], fromBrowser: Bool = false) {
         guard !urls.isEmpty else { return }
+        self.fromBrowser = fromBrowser
+        hideBrowser()
+        if urls.count == 1, FileList.isDirectory(urls[0]) { Recents.add(urls[0]) }
+        else { Recents.add(urls[0].deletingLastPathComponent()) }
         openedAt = ProcessInfo.processInfo.systemUptime
         generation += 1
         let gen = generation
@@ -150,7 +160,7 @@ final class Viewer: NSObject, NSWindowDelegate {
             NSApp.setActivationPolicy(.regular)
         }
         window.makeKeyAndOrderFront(nil)
-        if settings == nil { window.makeFirstResponder(canvas) }
+        if settings == nil { window.makeFirstResponder(browser ?? canvas) }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -232,9 +242,12 @@ final class Viewer: NSObject, NSWindowDelegate {
     // MARK: Actions
 
     func handleKey(_ event: NSEvent) -> Bool {
-        guard let chord = KeyChord(event: event), let action = config.keys[chord] else { return false }
-        perform(action)
-        return true
+        guard let chord = KeyChord(event: event) else { return false }
+        switch matcher.feed(chord, config.keys) {
+        case .action(let action): perform(action); return true
+        case .waiting: return true
+        case .unbound: return false
+        }
     }
 
     func perform(_ action: Action) {
@@ -249,6 +262,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         case .zoomOut: canvas.zoom(by: 0.8)
         case .fullscreen: toggleFullscreen()
         case .settings: toggleSettings()
+        case .browse: showBrowser(at: shownURL?.deletingLastPathComponent(), select: shownURL)
         case .close: close()
         case .quit: NSApp.terminate(nil)
         }
@@ -272,11 +286,12 @@ final class Viewer: NSObject, NSWindowDelegate {
     func toggleSettings() {
         if let s = settings {
             settings = nil
+            s.closing = true
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.1
                 s.animator().alphaValue = 0
             }, completionHandler: { s.removeFromSuperview() })
-            window?.makeFirstResponder(canvas)
+            window?.makeFirstResponder(browser ?? canvas)
         } else {
             let s = SettingsOverlay(viewer: self)
             s.frame = root.bounds
@@ -295,6 +310,12 @@ final class Viewer: NSObject, NSWindowDelegate {
 
     func close() {
         if settings != nil { toggleSettings() }
+        if browser == nil, fromBrowser, let url = shownURL ?? files.first {
+            showBrowser(at: url.deletingLastPathComponent(), select: url)
+            return
+        }
+        fromBrowser = false
+        hideBrowser()
         if isFullscreen { toggleFullscreen() }
         generation += 1
         window?.orderOut(nil)
@@ -308,6 +329,43 @@ final class Viewer: NSObject, NSWindowDelegate {
         NSApp.hide(nil)
         NSApp.setActivationPolicy(.accessory)
     }
+
+    // MARK: Browser
+
+    /// Shows uview's own file browser in the window, at `dir` (or where it was last left).
+    func showBrowser(at dir: URL? = nil, select: URL? = nil) {
+        let folder = dir ?? Recents.startFolder
+        generation += 1
+        files = []
+        shownURL = nil
+        fullRequested = nil
+        canvas.clear()
+        store.pin([])
+        controls.setInfo("")
+        controls.pointer(at: nil)
+        if let b = browser {
+            b.load(folder, select: select)
+        } else {
+            let b = BrowserView(viewer: self, dir: folder, select: select)
+            b.frame = root.bounds
+            root.addSubview(b, positioned: settings == nil ? .above : .below, relativeTo: settings)
+            browser = b
+        }
+        presentWindow()
+        if let f = firstFrame {
+            firstFrame = nil
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: f)
+        }
+    }
+
+    private func hideBrowser() {
+        guard let b = browser else { return }
+        browser = nil
+        b.removeFromSuperview()
+        if settings == nil { window?.makeFirstResponder(canvas) }
+    }
+
+    func chooseWithFinder(from dir: URL?) { onChooseFiles?(dir) }
 
     // MARK: Config
 
@@ -330,6 +388,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         canvas.pixelArt = new.pixelArt
         if shownURL != nil { prefetch(direction: 1) }
         settings?.refresh()
+        browser?.restyle()
     }
 
     private func applyBackground() {
@@ -355,7 +414,11 @@ final class Viewer: NSObject, NSWindowDelegate {
             if let path { DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { self.writeSnapshot(path) } }
             return
         }
-        if a == "controls" { controls.showAll() } else if let action = Action(rawValue: a) { perform(action) }
+        if a == "controls" { controls.showAll() }
+        else if a.hasPrefix("/") { browser?.typeSearch(String(a.dropFirst())) }
+        else if a == "down" { browser?.list.move(by: 1) }
+        else if a == "open" { browser?.openSelected() }
+        else if let action = Action(rawValue: a) { perform(action) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { self.run(actions.dropFirst(), then: path) }
     }
 
