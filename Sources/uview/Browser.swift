@@ -169,30 +169,6 @@ enum Format {
     }
 }
 
-/// A plain text link, used for the Finder fallback.
-final class TextLink: NSButton {
-    var onClick: (() -> Void)?
-
-    init(_ title: String) {
-        super.init(frame: .zero)
-        self.title = title
-        isBordered = false
-        target = self
-        action = #selector(clicked)
-        focusRingType = .none
-        setButtonType(.momentaryChange)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    func style(_ color: NSColor, font: NSFont) {
-        attributedTitle = NSAttributedString(string: title, attributes: [.foregroundColor: color, .font: font])
-    }
-
-    @objc private func clicked() { onClick?() }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
 /// Shared look: one monospaced font, and the foreground at a few strengths.
 struct BrowserStyle {
     var fg: NSColor = .white
@@ -215,7 +191,6 @@ final class BrowserView: NSView {
     private(set) var items: [BrowserItem] = []
     var style = BrowserStyle()
 
-    private let finder = TextLink("o finder")
     private let scroll = NSScrollView()
     let list = ListView()
     let preview = PreviewView()
@@ -237,10 +212,6 @@ final class BrowserView: NSView {
         self.dir = dir
         super.init(frame: .zero)
         autoresizingMask = [.width, .height]
-        finder.onClick = { [weak self] in
-            guard let self else { return }
-            self.viewer?.chooseWithFinder(from: self.dir)
-        }
         scroll.documentView = list
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -251,7 +222,7 @@ final class BrowserView: NSView {
                                                name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         list.browser = self
         preview.browser = self
-        for v in [finder, scroll, preview] as [NSView] { addSubview(v) }
+        for v in [scroll, preview] as [NSView] { addSubview(v) }
         restyle()
         load(dir, select: select)
     }
@@ -267,7 +238,6 @@ final class BrowserView: NSView {
         style.fg = (viewer?.config.background.luminance ?? 0) > 0.5 ? .black : .white
         list.style = style
         preview.style = style
-        finder.style(style.fg.withAlphaComponent(0.4), font: style.small)
         needsDisplay = true
         list.needsDisplay = true
         preview.needsDisplay = true
@@ -275,8 +245,6 @@ final class BrowserView: NSView {
 
     override func layout() {
         super.layout()
-        finder.sizeToFit()
-        finder.frame.origin = CGPoint(x: bounds.width - pad - finder.frame.width, y: pad - 3)
         let top = pad + headerHeight
         let bottom = bounds.height - pad - style.row
         scroll.frame = CGRect(x: pad - 6, y: top, width: listWidth, height: max(0, bottom - top - 6))
@@ -427,7 +395,6 @@ final class BrowserView: NSView {
                 refilter(keep: keep)
             }
         case (_, "~"): load(FileManager.default.homeDirectoryForCurrentUser, select: nil)
-        case (_, "o"): viewer?.chooseWithFinder(from: dir)
         case (_, ","): viewer?.perform(.settings)
         case (_, let c) where c.count == 1 && ("1"..."9").contains(c):
             let n = Int(c)! - 1

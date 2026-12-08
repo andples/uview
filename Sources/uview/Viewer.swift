@@ -47,7 +47,6 @@ final class Viewer: NSObject, NSWindowDelegate {
     private var fromBrowser = false
     private var matcher = KeyMatcher()
     /// Opens the system file panel; set by the app delegate.
-    var onChooseFiles: ((URL?) -> Void)?
     private var watcher: ConfigFile?
     private var firstFrame: (() -> Void)?
     private var openedAt: TimeInterval?
@@ -369,7 +368,6 @@ final class Viewer: NSObject, NSWindowDelegate {
         if settings == nil { window?.makeFirstResponder(canvas) }
     }
 
-    func chooseWithFinder(from dir: URL?) { onChooseFiles?(dir) }
 
     // MARK: Config
 

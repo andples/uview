@@ -11,7 +11,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = makeMenu()
-        viewer.onChooseFiles = { [weak self] dir in self?.openPanel(from: dir) }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -48,24 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    @objc func chooseFiles() { openPanel(from: nil) }
-
-    /// The system file panel, for anyone who'd rather use it than uview's own browser.
-    func openPanel(from dir: URL?) {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        let panel = NSOpenPanel()
-        panel.directoryURL = dir
-        panel.allowedContentTypes = [.image, .folder]
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
-        if panel.runModal() == .OK {
-            viewer.open(panel.urls)
-        } else if !viewer.hasWindow {
-            // Nothing chosen: fall back to uview's own browser. Only cmd+q quits.
-            viewer.showBrowser()
-        }
-    }
+    @objc func browse() { viewer.perform(.browse) }
 
     @objc func showSettings() {
         if viewer.hasWindow { viewer.perform(.settings) } else { NSWorkspace.shared.open(ConfigFile.url) }
@@ -81,7 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         app.addItem(withTitle: "Hide uview", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: "Quit uview", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let file = NSMenu(title: "File")
-        file.addItem(withTitle: "Open…", action: #selector(chooseFiles), keyEquivalent: "o")
+        file.addItem(withTitle: "Browse", action: #selector(browse), keyEquivalent: "o")
         file.addItem(withTitle: "Close", action: #selector(closeWindow), keyEquivalent: "w")
         for menu in [app, file] {
             let item = NSMenuItem()
