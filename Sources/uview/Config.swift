@@ -51,7 +51,7 @@ struct KeyChord: Hashable {
     private static let named: [UInt16: String] = [
         53: "esc", 36: "enter", 76: "enter", 48: "tab", 49: "space", 51: "backspace",
         117: "delete", 123: "left", 124: "right", 125: "down", 126: "up",
-        116: "pageup", 121: "pagedown",
+        115: "home", 119: "end", 116: "pageup", 121: "pagedown",
     ]
 
     /// "left", "q", "G", "cmd+w", "shift+space", or a sequence of plain keys like "gg".
@@ -74,10 +74,25 @@ struct KeyChord: Hashable {
         }
         let lower = key.lowercased()
         if let alias = Self.aliases[lower] { key = alias } else if Self.named.values.contains(lower) { key = lower }
+        // With Cmd or Ctrl the event's letter is lower case ("cmd+W" is cmd+w), and
+        // "shift+g" is the character "G".
+        if !Self.named.values.contains(key) {
+            if cmd || ctrl { key = key.lowercased() } else if shift && key.count == 1 { key = key.uppercased() }
+        }
         self.key = key
         // Shift is part of the character itself for printable keys ("+", "?", "G").
         if !Self.named.values.contains(self.key) { shift = false }
         if isSequence && (cmd || ctrl || opt) { return nil }
+    }
+
+    /// The typed character with Shift's case and nothing else: Caps Lock is ignored, and
+    /// with Cmd or Ctrl held letters are lower case. nil for arrows, F-keys and the like.
+    static func characters(_ event: NSEvent) -> String? {
+        guard event.specialKey == nil, var c = event.charactersIgnoringModifiers, !c.isEmpty else { return nil }
+        let m = event.modifierFlags
+        if m.contains(.command) || m.contains(.control) { c = c.lowercased() }
+        else if m.contains(.capsLock) { c = m.contains(.shift) ? c.uppercased() : c.lowercased() }
+        return c
     }
 
     init(key: String, cmd: Bool = false, ctrl: Bool = false, opt: Bool = false, shift: Bool = false) {
@@ -94,10 +109,7 @@ struct KeyChord: Hashable {
             key = name
             shift = m.contains(.shift)
         } else {
-            // charactersIgnoringModifiers keeps Shift, so shift+g arrives as "G".
-            guard var c = event.charactersIgnoringModifiers, !c.isEmpty else { return nil }
-            // With Cmd or Ctrl held, letters match their lower-case spec ("cmd+w").
-            if m.contains(.command) || m.contains(.control) { c = c.lowercased() }
+            guard let c = Self.characters(event) else { return nil }
             key = c
         }
         cmd = m.contains(.command); ctrl = m.contains(.control); opt = m.contains(.option)
@@ -110,7 +122,17 @@ struct KeyMatcher {
 
     enum Result: Equatable { case action(Action), waiting, unbound }
 
+    mutating func reset() { pending = "" }
+
     mutating func feed(_ chord: KeyChord, _ keys: [KeyChord: Action]) -> Result {
+        let hadPending = !pending.isEmpty
+        let result = step(chord, keys)
+        // A key that breaks a sequence may start a new one, or be bound on its own.
+        if hadPending, pending.isEmpty, case .unbound = result { return step(chord, keys) }
+        return result
+    }
+
+    private mutating func step(_ chord: KeyChord, _ keys: [KeyChord: Action]) -> Result {
         if !chord.cmd, !chord.ctrl, !chord.opt, chord.key.count == 1, !chord.isNamed {
             let typed = pending + chord.key
             if typed.count > 1, let action = keys[KeyChord(key: typed)] {
@@ -199,7 +221,9 @@ struct Config: Equatable {
             }
             if section == "keys" {
                 guard let action = Action(rawValue: key) else { bad("unknown action \(key)"); continue }
-                guard !value.strings.isEmpty else { bad("keys are strings, like \(key) = \"x\""); continue }
+                if case .array = value {} else if value.strings.isEmpty {
+                    bad("keys are strings, like \(key) = \"x\""); continue
+                }
                 let chords = value.strings.compactMap { KeyChord($0) }
                 if chords.count != value.strings.count { bad("unknown key in \(key)") }
                 // An action listed in the file replaces its default keys.

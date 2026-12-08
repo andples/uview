@@ -4,7 +4,7 @@ import XCTest
 final class KeyChordTests: XCTestCase {
     func testModifiersAndNames() {
         XCTAssertEqual(KeyChord("cmd+w"), KeyChord(key: "w", cmd: true))
-        XCTAssertEqual(KeyChord("Cmd+W")?.key, "W")
+        XCTAssertEqual(KeyChord("Cmd+W")?.key, "w")
         XCTAssertEqual(KeyChord("Esc")?.key, "esc")
         XCTAssertEqual(KeyChord("escape")?.key, "esc")
         XCTAssertEqual(KeyChord("shift+space"), KeyChord(key: "space", shift: true))
@@ -35,6 +35,40 @@ final class KeyChordTests: XCTestCase {
         let keys = Config.defaultKeys.keys.map(\.key)
         XCTAssertFalse(keys.contains("home"))
         XCTAssertFalse(keys.contains("end"))
+    }
+}
+
+final class KeyReviewTests: XCTestCase {
+    func testCapitalWithCmdMatchesTheEvent() {
+        XCTAssertEqual(KeyChord("cmd+W"), KeyChord("cmd+w"))
+    }
+
+    func testShiftLetterIsTheCapital() {
+        XCTAssertEqual(KeyChord("shift+g"), KeyChord("G"))
+    }
+
+    func testOldHomeAndEndStillParseAsKeysNotSequences() {
+        XCTAssertEqual(KeyChord("home")?.isSequence, false)
+        let (cfg, errors) = Config.parse("[keys]\nfirst = \"home\"")
+        XCTAssertEqual(errors, [])
+        var m = KeyMatcher()
+        // h must not wait for the rest of "home".
+        XCTAssertEqual(m.feed(KeyChord(key: "h"), cfg.keys), .action(.prev))
+    }
+
+    func testEmptyListUnbinds() {
+        let (cfg, errors) = Config.parse("[keys]\nquit = []")
+        XCTAssertEqual(errors, [])
+        XCTAssertFalse(cfg.keys.values.contains(.quit))
+    }
+
+    func testBreakingKeyStartsANewSequence() {
+        var keys = Config.defaultKeys
+        keys[KeyChord(key: "ab")] = .fit
+        var m = KeyMatcher()
+        XCTAssertEqual(m.feed(KeyChord(key: "a"), keys), .waiting)
+        XCTAssertEqual(m.feed(KeyChord(key: "a"), keys), .waiting)
+        XCTAssertEqual(m.feed(KeyChord(key: "b"), keys), .action(.fit))
     }
 }
 

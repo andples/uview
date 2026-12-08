@@ -394,7 +394,7 @@ final class BrowserView: NSView {
 
     override func keyDown(with event: NSEvent) {
         let m = event.modifierFlags.intersection([.command, .control, .option])
-        let chars = event.charactersIgnoringModifiers ?? ""
+        let chars = KeyChord.characters(event) ?? ""
         if searching { searchKey(event, m, chars); return }
         if m.contains(.command) || m.contains(.option) { super.keyDown(with: event); return }
         let wasG = pendingG
@@ -477,7 +477,8 @@ final class BrowserView: NSView {
         case 125: list.move(by: 1)
         case 126: list.move(by: -1)
         default:
-            guard let c = event.characters, !c.isEmpty,
+            // Arrows, F-keys and the like arrive as private-use characters; never type those.
+            guard event.specialKey == nil, let c = event.characters, !c.isEmpty,
                   c.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return }
             query += c
             refilter(keep: nil)
@@ -708,12 +709,25 @@ final class PreviewView: NSView {
                     }
                 }
             } else {
-                decoded = cache.object(forKey: new.url as NSURL)
+                decoded = cache.object(forKey: new.url as NSURL).flatMap { bigEnough($0) ? $0 : nil }
                 if decoded == nil { request(new.url) }
             }
         }
-        for n in neighbours where !n.isFolder && cache.object(forKey: n.url as NSURL) == nil { request(n.url) }
+        for n in neighbours where !n.isFolder && !(cache.object(forKey: n.url as NSURL).map(bigEnough) ?? false) {
+            request(n.url)
+        }
         needsDisplay = true
+    }
+
+    /// A cached preview decoded for a smaller pane (before the window grew) gets decoded again.
+    private func bigEnough(_ d: Decoded) -> Bool {
+        d.isFull || CGFloat(max(d.image.width, d.image.height)) >= CGFloat(maxPixel) * 0.9
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let grew = newSize.width > frame.width + 1 || newSize.height > frame.height + 1
+        super.setFrameSize(newSize)
+        if grew, let item, !item.isFolder, let d = decoded, !bigEnough(d) { request(item.url) }
     }
 
     private func request(_ url: URL) {

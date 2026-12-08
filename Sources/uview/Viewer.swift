@@ -82,8 +82,8 @@ final class Viewer: NSObject, NSWindowDelegate {
         guard !urls.isEmpty else { return }
         self.fromBrowser = fromBrowser
         hideBrowser()
-        if urls.count == 1, FileList.isDirectory(urls[0]) { Recents.add(urls[0]) }
-        else { Recents.add(urls[0].deletingLastPathComponent()) }
+        matcher.reset()
+        Recents.add(FileList.isDirectory(urls[0]) ? urls[0] : urls[0].deletingLastPathComponent())
         openedAt = ProcessInfo.processInfo.systemUptime
         generation += 1
         let gen = generation
@@ -242,7 +242,9 @@ final class Viewer: NSObject, NSWindowDelegate {
     // MARK: Actions
 
     func handleKey(_ event: NSEvent) -> Bool {
+        // The browser has its own keys; only closing and quitting reach past it.
         guard let chord = KeyChord(event: event) else { return false }
+        if browser != nil, let a = config.keys[chord], a != .close, a != .quit { return false }
         switch matcher.feed(chord, config.keys) {
         case .action(let action): perform(action); return true
         case .waiting: return true
@@ -309,6 +311,7 @@ final class Viewer: NSObject, NSWindowDelegate {
     }
 
     func close() {
+        matcher.reset()
         if settings != nil { toggleSettings() }
         if browser == nil, fromBrowser, let url = shownURL ?? files.first {
             showBrowser(at: url.deletingLastPathComponent(), select: url)
@@ -335,6 +338,7 @@ final class Viewer: NSObject, NSWindowDelegate {
     /// Shows uview's own file browser in the window, at `dir` (or where it was last left).
     func showBrowser(at dir: URL? = nil, select: URL? = nil) {
         let folder = dir ?? Recents.startFolder
+        matcher.reset()
         generation += 1
         files = []
         shownURL = nil
