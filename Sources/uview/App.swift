@@ -62,10 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if panel.runModal() == .OK {
             viewer.open(panel.urls)
         } else if !viewer.hasWindow {
-            // Nothing chosen: go back to waiting in the background, or quit a bare launch.
-            guard opened else { NSApp.terminate(nil); return }
-            NSApp.hide(nil)
-            NSApp.setActivationPolicy(.accessory)
+            // Nothing chosen: fall back to uview's own browser. Only cmd+q quits.
+            viewer.showBrowser()
         }
     }
 

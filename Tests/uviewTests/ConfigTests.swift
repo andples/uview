@@ -248,3 +248,21 @@ final class FolderTests: XCTestCase {
         XCTAssertEqual(FileList.expand([one, dir]).count, 4)
     }
 }
+
+final class QuitKeyTests: XCTestCase {
+    /// Only cmd+q quits and only cmd+w closes; esc goes back to the browser, q does nothing.
+    func testEscNeverCloses() {
+        let keys = Config.defaultKeys
+        XCTAssertEqual(keys[KeyChord("esc")!], .browse)
+        XCTAssertNil(keys[KeyChord("q")!])
+        XCTAssertEqual(keys[KeyChord("cmd+w")!], .close)
+        XCTAssertEqual(keys[KeyChord("cmd+q")!], .quit)
+        XCTAssertEqual(Set(keys.filter { $0.value == .close || $0.value == .quit }.keys.map(\.cmd)), [true])
+    }
+
+    func testTemplateMatchesDefaults() {
+        let (parsed, problems) = Config.parse(Config.template)
+        XCTAssertEqual(problems, [])
+        XCTAssertEqual(parsed.keys, Config.defaultKeys)
+    }
+}

@@ -161,7 +161,7 @@ struct Config: Equatable {
     static let defaultKeySpecs: [(Action, [String])] = [
         (.prev, ["left", "h"]), (.next, ["right", "l"]), (.first, ["gg"]), (.last, ["G"]),
         (.fit, ["0"]), (.actual, ["1"]), (.zoomIn, ["=", "+"]), (.zoomOut, ["-"]),
-        (.fullscreen, ["f"]), (.settings, [","]), (.browse, ["o"]), (.close, ["esc", "q", "cmd+w"]),
+        (.fullscreen, ["f"]), (.settings, [","]), (.browse, ["o", "esc"]), (.close, ["cmd+w"]),
         (.quit, ["cmd+q"]),
     ]
     static let defaultKeys: [KeyChord: Action] = {
@@ -193,8 +193,8 @@ struct Config: Equatable {
         zoom_out = "-"
         fullscreen = "f"
         settings = ","
-        browse = "o"
-        close = ["esc", "q", "cmd+w"]
+        browse = ["o", "esc"]     # back to the folder browser
+        close = "cmd+w"
         quit = "cmd+q"
 
         """

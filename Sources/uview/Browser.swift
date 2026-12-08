@@ -420,15 +420,12 @@ final class BrowserView: NSView {
         case (36, _), (76, _), (124, _), (_, "l"): openSelected()
         case (123, _), (51, _), (_, "h"), (_, "-"): up()
         case (_, "/"): startSearch()
-        case (53, _):
+        case (53, _):   // esc only clears a kept filter; it never closes anything
             if !query.isEmpty {
                 let keep = selectedItem?.url
                 query = ""
                 refilter(keep: keep)
-            } else {
-                viewer?.close()
             }
-        case (_, "q"): viewer?.close()
         case (_, "~"): load(FileManager.default.homeDirectoryForCurrentUser, select: nil)
         case (_, "o"): viewer?.chooseWithFinder(from: dir)
         case (_, ","): viewer?.perform(.settings)
@@ -452,17 +449,14 @@ final class BrowserView: NSView {
             case "n", "j": list.move(by: 1)
             case "p", "k": list.move(by: -1)
             case "u": query = ""; refilter(keep: nil)
-            case "w":
-                var q = query
-                while q.last == " " { q.removeLast() }
-                while let c = q.last, c.isLetter || c.isNumber { q.removeLast() }
-                if q == query, !q.isEmpty { q.removeLast() }
-                query = q
-                refilter(keep: nil)
+            case "w": deleteWord()
             default: break
             }
             return
         }
+        // The usual Mac text keys: option+backspace deletes a word, cmd+backspace the whole query.
+        if event.keyCode == 51, m == .option { deleteWord(); return }
+        if event.keyCode == 51, m == .command { query = ""; refilter(keep: nil); return }
         guard !m.contains(.command), !m.contains(.option) else { return }
         switch event.keyCode {
         case 53:   // esc: back to how it was
@@ -483,6 +477,15 @@ final class BrowserView: NSView {
             query += c
             refilter(keep: nil)
         }
+    }
+
+    private func deleteWord() {
+        var q = query
+        while q.last == " " { q.removeLast() }
+        while let c = q.last, c.isLetter || c.isNumber { q.removeLast() }
+        if q == query, !q.isEmpty { q.removeLast() }
+        query = q
+        refilter(keep: nil)
     }
 
     /// For the snapshot hooks: type a search as if from the keyboard.
