@@ -92,3 +92,39 @@ final class TrashTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), Data("x".utf8))
     }
 }
+
+final class SortTests: XCTestCase {
+    private func item(_ name: String, folder: Bool = false, size: Int = 0, day: Double = 0) -> BrowserItem {
+        BrowserItem(url: URL(fileURLWithPath: "/x/" + name), isFolder: folder, size: size,
+                    modified: Date(timeIntervalSince1970: day * 86_400), created: Date(timeIntervalSince1970: -day))
+    }
+
+    private var sample: [BrowserItem] {
+        [item("b.png", size: 30, day: 1), item("Z", folder: true, day: 9), item("a10.jpg", size: 10, day: 3),
+         item("a2.gif", size: 20, day: 2), item("A", folder: true, day: 1)]
+    }
+
+    func testNameIsNaturalWithFoldersFirst() {
+        XCTAssertEqual(SortOrder.default.apply(sample).map(\.name), ["A", "Z", "a2.gif", "a10.jpg", "b.png"])
+        XCTAssertEqual(SortOrder(key: .name, descending: true).apply(sample).map(\.name),
+                       ["Z", "A", "b.png", "a10.jpg", "a2.gif"])
+    }
+
+    func testSizeDateAndType() {
+        XCTAssertEqual(SortOrder(key: .size, descending: true).apply(sample).map(\.name),
+                       ["A", "Z", "b.png", "a2.gif", "a10.jpg"])
+        XCTAssertEqual(SortOrder(key: .size, descending: false).apply(sample).map(\.name),
+                       ["A", "Z", "a10.jpg", "a2.gif", "b.png"])
+        XCTAssertEqual(SortOrder(key: .modified, descending: true).apply(sample).map(\.name),
+                       ["Z", "A", "a10.jpg", "a2.gif", "b.png"])
+        XCTAssertEqual(SortOrder(key: .type, descending: false).apply(sample).map(\.name),
+                       ["A", "Z", "a2.gif", "a10.jpg", "b.png"])
+    }
+
+    func testPickingFlipsOrStartsNaturally() {
+        let date = SortOrder.default.picking(.modified)
+        XCTAssertEqual(date, SortOrder(key: .modified, descending: true))
+        XCTAssertEqual(date.picking(.modified), SortOrder(key: .modified, descending: false))
+        XCTAssertEqual(date.picking(.name), SortOrder(key: .name, descending: false))
+    }
+}

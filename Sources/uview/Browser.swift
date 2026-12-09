@@ -45,12 +45,14 @@ struct BrowserItem: Equatable {
     let isFolder: Bool
     var size = 0
     var modified: Date?
+    var created: Date?
 
     var name: String { url.lastPathComponent }
 
     /// Subfolders first, then images, each in Finder's name order. nil if the folder can't be read.
     static func list(_ dir: URL) -> [BrowserItem]? {
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .contentModificationDateKey]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .fileSizeKey, .contentModificationDateKey,
+                                      .creationDateKey]
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return nil }
         var folders: [BrowserItem] = [], images: [BrowserItem] = []
@@ -58,17 +60,100 @@ struct BrowserItem: Equatable {
             let v = try? u.resourceValues(forKeys: Set(keys))
             if v?.isDirectory == true {
                 if v?.isPackage != true {
-                    folders.append(BrowserItem(url: u, isFolder: true, modified: v?.contentModificationDate))
+                    folders.append(BrowserItem(url: u, isFolder: true, modified: v?.contentModificationDate,
+                                               created: v?.creationDate))
                 }
             } else if FileList.isImage(u) {
                 images.append(BrowserItem(url: u, isFolder: false, size: v?.fileSize ?? 0,
-                                          modified: v?.contentModificationDate))
+                                          modified: v?.contentModificationDate, created: v?.creationDate))
             }
         }
         let byName: (BrowserItem, BrowserItem) -> Bool = {
             $0.name.localizedStandardCompare($1.name) == .orderedAscending
         }
         return folders.sorted(by: byName) + images.sorted(by: byName)
+    }
+}
+
+/// How the browser (and stepping through images) orders a folder. Folders always come first.
+struct SortOrder: Equatable {
+    enum Key: String, CaseIterable {
+        case name, modified, created, size, type
+
+        /// The key after `s` that picks it.
+        var letter: Character {
+            switch self {
+            case .name: return "n"
+            case .modified: return "m"
+            case .created: return "c"
+            case .size: return "s"
+            case .type: return "t"
+            }
+        }
+
+        /// The natural first direction: A to Z, newest first, largest first.
+        var startsDescending: Bool { self == .modified || self == .created || self == .size }
+    }
+
+    var key: Key = .name
+    var descending = false
+
+    static let `default` = SortOrder()
+
+    /// Saved between runs, with the recent folders.
+    static var current: SortOrder {
+        get {
+            let d = Recents.defaults
+            guard let k = d.string(forKey: "sortKey").flatMap(Key.init(rawValue:)) else { return .default }
+            return SortOrder(key: k, descending: d.bool(forKey: "sortDescending"))
+        }
+        set {
+            Recents.defaults.set(newValue.key.rawValue, forKey: "sortKey")
+            Recents.defaults.set(newValue.descending, forKey: "sortDescending")
+        }
+    }
+
+    /// Picking the key already in use reverses it; a new key starts in its natural direction.
+    func picking(_ k: Key) -> SortOrder {
+        k == key ? SortOrder(key: k, descending: !descending) : SortOrder(key: k, descending: k.startsDescending)
+    }
+
+    var label: String {
+        let arrow = descending ? "↓" : "↑"
+        switch key {
+        case .name: return "name \(descending ? "z-a" : "a-z")"
+        case .modified: return "modified \(descending ? "newest" : "oldest") \(arrow)"
+        case .created: return "created \(descending ? "newest" : "oldest") \(arrow)"
+        case .size: return "size \(descending ? "largest" : "smallest") \(arrow)"
+        case .type: return "type \(descending ? "z-a" : "a-z")"
+        }
+    }
+
+    /// Folders first, then images; ties fall back to name order.
+    func apply(_ items: [BrowserItem]) -> [BrowserItem] {
+        func byName(_ a: BrowserItem, _ b: BrowserItem) -> ComparisonResult {
+            a.name.localizedStandardCompare(b.name)
+        }
+        func compare(_ a: BrowserItem, _ b: BrowserItem) -> ComparisonResult {
+            switch key {
+            case .name: return byName(a, b)
+            case .modified: return cmp(a.modified ?? .distantPast, b.modified ?? .distantPast)
+            case .created: return cmp(a.created ?? .distantPast, b.created ?? .distantPast)
+            case .size: return cmp(a.size, b.size)
+            case .type:
+                return a.url.pathExtension.lowercased().localizedStandardCompare(b.url.pathExtension.lowercased())
+            }
+        }
+        func cmp<T: Comparable>(_ a: T, _ b: T) -> ComparisonResult {
+            a < b ? .orderedAscending : a > b ? .orderedDescending : .orderedSame
+        }
+        return items.sorted { a, b in
+            if a.isFolder != b.isFolder { return a.isFolder }
+            var r = compare(a, b)
+            if descending { r = r == .orderedAscending ? .orderedDescending : r == .orderedDescending ? .orderedAscending : r }
+            if r == .orderedSame { r = byName(a, b) }
+            return r == .orderedAscending
+        }
     }
 }
 
@@ -197,6 +282,8 @@ final class BrowserView: NSView {
     private var pendingG = false
     private var pendingD = false
     private var pendingMark = false
+    private var pendingSort = false
+    private(set) var sort = SortOrder.current
     /// A vim count typed before a motion or delete ("10" in 10k); nil when none.
     private(set) var count: Int?
     /// Where visual mode started (a row in the list); nil outside visual mode.
@@ -353,6 +440,10 @@ final class BrowserView: NSView {
             let n = abs(list.selected - a) + 1
             left.append(NSAttributedString(string: "-- VISUAL --", attributes: style.attrs(0.9, bold: true)))
             left.append(NSAttributedString(string: "   \(n) selected", attributes: style.attrs(0.5)))
+        } else if pendingSort {
+            let menu = SortOrder.Key.allCases.map { "\($0.letter) \($0.rawValue)" }.joined(separator: "  ")
+            left.append(NSAttributedString(string: "sort:  ", attributes: style.attrs(0.9, bold: true)))
+            left.append(NSAttributedString(string: menu + "   (again to reverse)", attributes: style.attrs(0.6)))
         } else if let message {
             left.append(NSAttributedString(string: message, attributes: style.attrs(0.75)))
         } else if searching || !query.isEmpty {
@@ -368,12 +459,13 @@ final class BrowserView: NSView {
             left.append(NSAttributedString(
                 string: "\(folders) folder\(folders == 1 ? "" : "s")  \(images) image\(images == 1 ? "" : "s")",
                 attributes: style.attrs(0.4)))
+            left.append(NSAttributedString(string: "   sort: " + sort.label, attributes: style.attrs(0.3)))
         }
         left.draw(at: CGPoint(x: pad, y: y))
         let pos = list.rows.isEmpty ? "0/0" : "\(list.selected + 1)/\(list.rows.count)"
         let hint = searching ? "enter keep · esc cancel · ^n ^p move"
             : visualAnchor != nil ? "d x to bin · esc cancel"
-            : "h esc back · l open · / search · v select · x bin · u undo"
+            : "h esc back · l open · / search · s sort · v select · x bin · u undo"
         let right = NSMutableAttributedString(string: hint + "   ", attributes: style.attrs(0.25, small: true))
         if let count { right.append(NSAttributedString(string: "\(count)   ", attributes: style.attrs(0.9, bold: true))) }
         right.append(NSAttributedString(string: pos, attributes: style.attrs(0.55)))
@@ -401,7 +493,7 @@ final class BrowserView: NSView {
             DispatchQueue.main.async {
                 guard let self, gen == self.loadGeneration else { return }
                 self.listed = listed != nil
-                self.items = listed ?? []
+                self.items = self.sort.apply(listed ?? [])
                 self.refilter(keep: select)
             }
         }
@@ -460,12 +552,13 @@ final class BrowserView: NSView {
         if searching { searchKey(event, m, chars); return }
         if m.contains(.command) || m.contains(.option) { super.keyDown(with: event); return }
         if message != nil { message = nil; needsDisplay = true }
-        let wasG = pendingG, wasD = pendingD, wasMark = pendingMark
+        let wasG = pendingG, wasD = pendingD, wasMark = pendingMark, wasSort = pendingSort
         pendingG = false
+        pendingSort = false
         pendingD = false
         pendingMark = false
         // A count: 1–9 starts one, 0 continues it (a lone 0 isn't a count, as in vim).
-        if m.isEmpty, !wasMark, let digit = Int(chars), chars.count == 1, digit > 0 || count != nil {
+        if m.isEmpty, !wasMark, !wasSort, let digit = Int(chars), chars.count == 1, digit > 0 || count != nil {
             count = min(99_999, (count ?? 0) * 10 + digit)
             needsDisplay = true
             return
@@ -484,6 +577,12 @@ final class BrowserView: NSView {
             case "n", "j": list.move(by: n)
             case "p", "k": list.move(by: -n)
             default: super.keyDown(with: event)
+            }
+            return
+        }
+        if wasSort {   // s then a letter: how to sort
+            if let c = chars.first, let k = SortOrder.Key.allCases.first(where: { $0.letter == c }) {
+                setSort(sort.picking(k))
             }
             return
         }
@@ -508,6 +607,8 @@ final class BrowserView: NSView {
         case (_, "D"): trash(visualAnchor != nil ? visualRows : cursorRows(n))
         case (_, "u"): undoTrash()
         case (_, "'"): pendingMark = true
+        case (_, "s"): pendingSort = true
+        case (_, "S"): setSort(sort.picking(sort.key))
         case (36, _), (76, _), (49, _), (124, _), (_, "l"): endVisual(); openSelected()
         case (123, _), (51, _), (_, "h"), (_, "-"): up()
         case (_, "/"): endVisual(); startSearch()
@@ -525,6 +626,17 @@ final class BrowserView: NSView {
         case (_, ","): viewer?.perform(.settings)
         default: super.keyDown(with: event)
         }
+    }
+
+    // MARK: Sorting
+
+    func setSort(_ new: SortOrder) {
+        sort = new
+        SortOrder.current = new
+        let keep = selectedItem?.url
+        items = new.apply(items)
+        refilter(keep: keep)
+        message = "sorted by " + new.label
     }
 
     // MARK: Visual mode and the Bin

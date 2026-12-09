@@ -96,7 +96,9 @@ final class Viewer: NSObject, NSWindowDelegate {
             presentWindow()
             showCurrent()
             DispatchQueue.global(qos: .userInitiated).async {
-                var list = FileList.images(in: file.deletingLastPathComponent())
+                // The same order as the browser, so stepping matches the list.
+                var list = SortOrder.current.apply(BrowserItem.list(file.deletingLastPathComponent()) ?? [])
+                    .filter { !$0.isFolder }.map(\.url)
                 var at = list.firstIndex { $0.lastPathComponent == file.lastPathComponent }
                 if at == nil { list.insert(file, at: 0); at = 0 }
                 DispatchQueue.main.async {
