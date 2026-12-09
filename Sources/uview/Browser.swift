@@ -574,8 +574,8 @@ final class BrowserView: NSView {
             case "u": list.move(by: -half * n)
             case "f": list.move(by: list.visibleRows * n)
             case "b": list.move(by: -list.visibleRows * n)
-            case "n", "j": list.move(by: n)
-            case "p", "k": list.move(by: -n)
+            case "n", "j": list.step(by: n)
+            case "p", "k": list.step(by: -n)
             default: super.keyDown(with: event)
             }
             return
@@ -593,8 +593,8 @@ final class BrowserView: NSView {
         switch (event.keyCode, chars) {
         case (_, "g"):
             if wasG { list.select((counted ?? 1) - 1) } else { pendingG = true; count = counted }
-        case (125, _), (_, "j"): list.move(by: n)
-        case (126, _), (_, "k"): list.move(by: -n)
+        case (125, _), (_, "j"): list.step(by: n)
+        case (126, _), (_, "k"): list.step(by: -n)
         case (_, "G"): list.select(counted.map { $0 - 1 } ?? list.rows.count - 1)
         case (_, "v"), (_, "V"):
             if visualAnchor == nil { startVisual() } else { endVisual() }
@@ -719,8 +719,8 @@ final class BrowserView: NSView {
         defer { needsDisplay = true }
         if m == .control {
             switch chars {
-            case "n", "j": list.move(by: 1)
-            case "p", "k": list.move(by: -1)
+            case "n", "j": list.step(by: 1)
+            case "p", "k": list.step(by: -1)
             case "u": query = ""; refilter(keep: nil)
             case "w": deleteWord()
             default: break
@@ -741,8 +741,8 @@ final class BrowserView: NSView {
             if list.rows.count == 1 { openSelected() }
         case 51:
             if query.isEmpty { searching = false } else { query.removeLast(); refilter(keep: nil) }
-        case 125: list.move(by: 1)
-        case 126: list.move(by: -1)
+        case 125: list.step(by: 1)
+        case 126: list.step(by: -1)
         default:
             // Arrows, F-keys and the like arrive as private-use characters; never type those.
             guard event.specialKey == nil, let c = event.characters, !c.isEmpty,
@@ -822,6 +822,13 @@ final class ListView: NSView {
     }
 
     func move(by d: Int) { select(selected + d) }
+
+    /// One step at a time, wrapping past either end (j on the last row goes to the first).
+    func step(by d: Int) {
+        guard !rows.isEmpty else { return }
+        let n = rows.count
+        select(((selected + d) % n + n) % n)
+    }
 
     func scrollToSelection() {
         guard rows.indices.contains(selected) else { scroll(.zero); return }

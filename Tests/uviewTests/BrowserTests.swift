@@ -128,3 +128,18 @@ final class SortTests: XCTestCase {
         XCTAssertEqual(date.picking(.name), SortOrder(key: .name, descending: false))
     }
 }
+
+final class WrapTests: XCTestCase {
+    func testStepWrapsBothWays() {
+        let list = ListView()
+        list.set((0..<5).map { ListView.Row(index: $0, match: Fuzzy.Match(score: 0, positions: [])) }, selected: 0)
+        list.step(by: -1)
+        XCTAssertEqual(list.selected, 4)
+        list.step(by: 1)
+        XCTAssertEqual(list.selected, 0)
+        list.step(by: 7)
+        XCTAssertEqual(list.selected, 2)
+        list.move(by: 10)   // page moves still stop at the end
+        XCTAssertEqual(list.selected, 4)
+    }
+}
