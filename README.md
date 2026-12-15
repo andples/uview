@@ -12,11 +12,21 @@ A minimal macOS image viewer built to be clean, quick and customisable.
 
 Requires macOS 13 or later and Swift.
 
+With Homebrew:
+
+```sh
+brew tap andples/tap
+brew trust andples/tap   # needed on Homebrew 6 and later
+brew install andples/tap/uview
+```
+
+Or from a clone of this repo:
+
 ```sh
 ./scripts/build-app.sh --install
 ```
 
-This builds `uview.app` into `/Applications` and links the `uview` command into `~/.local/bin`.
+The script builds `uview.app` into `/Applications` and links the `uview` command into `~/.local/bin`.
 
 ## Usage
 
