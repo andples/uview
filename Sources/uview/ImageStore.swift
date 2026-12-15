@@ -190,8 +190,11 @@ enum FileList {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
     }
 
-    /// The images in a folder, in Finder's name order.
-    static func images(in dir: URL) -> [URL] {
+    /// The images in a folder, in the browser's order.
+    static func images(in dir: URL, order: SortOrder = .current) -> [URL] {
+        if order != .default {
+            return order.apply(BrowserItem.list(dir) ?? []).filter { !$0.isFolder }.map(\.url)
+        }
         let items = (try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         return items.filter(isImage).sorted {

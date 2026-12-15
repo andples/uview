@@ -244,6 +244,8 @@ final class FolderTests: XCTestCase {
 
     func testViewerFileList() {
         XCTAssertEqual(FileList.images(in: dir).map(\.lastPathComponent), ["img2.png", "img10.png", "photo.JPG"])
+        XCTAssertEqual(FileList.images(in: dir, order: SortOrder(key: .name, descending: true)).map(\.lastPathComponent),
+                       ["photo.JPG", "img10.png", "img2.png"])
         let one = dir.appendingPathComponent("notes.txt")
         XCTAssertEqual(FileList.expand([one, dir]).count, 4)
     }

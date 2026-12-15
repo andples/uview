@@ -77,6 +77,9 @@ final class Viewer: NSObject, NSWindowDelegate {
         }
     }
 
+    /// The image being looked at, even before it has decoded.
+    private var current: URL? { files.indices.contains(index) ? files[index] : nil }
+
     var hasWindow: Bool { window?.isVisible ?? false }
 
     // MARK: Opening
@@ -120,6 +123,7 @@ final class Viewer: NSObject, NSWindowDelegate {
             presentWindow()
             if files.isEmpty {
                 shownURL = nil
+                Recents.lastFolder = urls[0]   // so esc goes to this folder
                 canvas.showMessage("No images here", color: messageColor)
                 updateInfo()
             } else {
@@ -269,7 +273,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         case .zoomOut: canvas.zoom(by: 0.8)
         case .fullscreen: toggleFullscreen()
         case .settings: toggleSettings()
-        case .browse: showBrowser(at: shownURL?.deletingLastPathComponent(), select: shownURL)
+        case .browse: showBrowser(at: current?.deletingLastPathComponent(), select: current)
         case .close: close()
         case .quit: NSApp.terminate(nil)
         }
@@ -287,7 +291,8 @@ final class Viewer: NSObject, NSWindowDelegate {
         guard let window, let screen = window.screen ?? targetScreen else { return }
         isFullscreen.toggle()
         NSApp.presentationOptions = isFullscreen ? [.autoHideMenuBar, .autoHideDock] : []
-        window.setFrame(targetFrame(on: screen), display: true)
+        // The options change the visible frame, but only a newly fetched NSScreen knows it.
+        window.setFrame(targetFrame(on: window.screen ?? screen), display: true)
     }
 
     func toggleSettings() {
@@ -318,12 +323,13 @@ final class Viewer: NSObject, NSWindowDelegate {
     func close() {
         matcher.reset()
         if settings != nil { toggleSettings() }
-        if browser == nil, fromBrowser, let url = shownURL ?? files.first {
+        if browser == nil, fromBrowser, let url = current {
             showBrowser(at: url.deletingLastPathComponent(), select: url)
             return
         }
         fromBrowser = false
         hideBrowser()
+        Trash.last = []
         if isFullscreen { toggleFullscreen() }
         generation += 1
         window?.orderOut(nil)
