@@ -329,7 +329,7 @@ final class Viewer: NSObject, NSWindowDelegate {
         }
         fromBrowser = false
         hideBrowser()
-        Trash.last = []
+        Trash.batches = []
         if isFullscreen { toggleFullscreen() }
         generation += 1
         window?.orderOut(nil)

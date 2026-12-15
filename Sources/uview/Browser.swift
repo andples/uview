@@ -698,7 +698,7 @@ final class BrowserView: NSView {
         let files = picked.filter { !$0.isFolder }.map(\.url)
         guard !files.isEmpty else { message = "only images go to the Bin, not folders"; return }
         let (moved, failed) = Trash.move(files)
-        if !moved.isEmpty { Trash.last = moved }
+        if !moved.isEmpty { Trash.batches.append(moved) }
         let gone = Set(moved.map(\.from))
         // Land on the first row after the range that's still there, else the one before.
         let after = list.rows[(rows.upperBound + 1)...].first { !gone.contains(items[$0.index].url) }
@@ -714,12 +714,13 @@ final class BrowserView: NSView {
     }
 
     private func undoTrash() {
-        guard !Trash.last.isEmpty else { message = "nothing to undo"; return }
-        let restored = Trash.restore(Trash.last)
-        // Keep what couldn't go back (its place is taken, its folder is gone), to try again.
-        Trash.last.removeAll { restored.contains($0.from) }
+        guard !Trash.batches.isEmpty else { message = "nothing to undo"; return }
+        let (restored, stuck) = Trash.undo()
         var note = "\(restored.count) image\(restored.count == 1 ? "" : "s") put back"
-        if !Trash.last.isEmpty { note += " · \(Trash.last.count) couldn't be put back" }
+        if let folder = restored.first?.deletingLastPathComponent(), folder.path != dir.path {
+            note += " in \(folder.lastPathComponent)"
+        }
+        if stuck > 0 { note += " · \(stuck) couldn't be put back" }
         message = note
         if !restored.isEmpty { load(dir, select: restored.first) }
     }
@@ -1134,9 +1135,25 @@ final class PreviewView: NSView {
 enum Trash {
     struct Moved: Equatable { let from: URL; let to: URL }
 
-    /// The last batch moved, for `u`. Kept here because the browser goes away while an image is
-    /// open; forgotten when the window closes.
-    static var last: [Moved] = []
+    /// Every batch moved, newest last; `u` puts them back one at a time. Kept here because the
+    /// browser goes away while an image is open; forgotten when the window closes.
+    static var batches: [[Moved]] = []
+
+    /// Puts back the newest batch it can. What can't go back (its place is taken, its folder is
+    /// gone) is kept to try again, and doesn't stop older batches from being undone.
+    static func undo() -> (restored: [URL], stuck: Int) {
+        var stuck = 0
+        for i in batches.indices.reversed() {
+            let restored = restore(batches[i])
+            batches[i].removeAll { restored.contains($0.from) }
+            stuck += batches[i].count
+            if !restored.isEmpty {
+                if batches[i].isEmpty { batches.remove(at: i) }
+                return (restored, stuck)
+            }
+        }
+        return ([], stuck)
+    }
 
     static func move(_ urls: [URL]) -> (moved: [Moved], failed: [URL]) {
         var moved: [Moved] = [], failed: [URL] = []

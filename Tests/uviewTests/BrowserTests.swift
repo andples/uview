@@ -152,7 +152,7 @@ final class BrowserKeyTests: XCTestCase {
     override func setUpWithError() throws {
         savedSort = SortOrder.current
         SortOrder.current = .default
-        Trash.last = []
+        Trash.batches = []
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("uview-keys-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("empty"), withIntermediateDirectories: true)
         for n in 1...5 { try Data("\(n)".utf8).write(to: dir.appendingPathComponent("\(n).png")) }
@@ -160,8 +160,8 @@ final class BrowserKeyTests: XCTestCase {
 
     override func tearDownWithError() throws {
         // Whatever a test left in the Bin is its own; take it out again.
-        for m in Trash.last { try? FileManager.default.removeItem(at: m.to) }
-        Trash.last = []
+        for m in Trash.batches.joined() { try? FileManager.default.removeItem(at: m.to) }
+        Trash.batches = []
         SortOrder.current = savedSort
         try FileManager.default.removeItem(at: dir)
     }
@@ -185,7 +185,7 @@ final class BrowserKeyTests: XCTestCase {
         for keys in ["x", "X", "D", "dd", "5x", "vd"] { b.press(keys) }
         b.typeSearch("nothing")
         b.press("x")
-        XCTAssertEqual(Trash.last, [])
+        XCTAssertEqual(Trash.batches, [])
     }
 
     /// The temporary folder is under /var, which is a link to /private/var.
@@ -200,7 +200,7 @@ final class BrowserKeyTests: XCTestCase {
         XCTAssertEqual(b.selectedItem?.name, "4.png")
         b.press("u")
         XCTAssertEqual(images, ["1.png", "2.png", "3.png", "4.png", "5.png"])
-        XCTAssertEqual(Trash.last, [])
+        XCTAssertEqual(Trash.batches, [])
     }
 
     func testCountAfterAnAbandonedDeleteStartsAfresh() {
@@ -242,11 +242,38 @@ final class BrowserKeyTests: XCTestCase {
         b.press("u")
         XCTAssertEqual(try Data(contentsOf: first), Data("new".utf8))
         XCTAssertTrue(images.contains("2.png"))
-        XCTAssertEqual(Trash.last.map(\.from.lastPathComponent), ["1.png"])
+        XCTAssertEqual(Trash.batches.joined().map(\.from.lastPathComponent), ["1.png"])
         settle(b)
         try FileManager.default.removeItem(at: first)
         b.press("u")
         XCTAssertEqual(try Data(contentsOf: first), Data("1".utf8))
+    }
+
+    func testUndoGoesBackThroughEveryDelete() {
+        let b = browser(select: "1.png")
+        b.press("xx2x")
+        XCTAssertEqual(images, ["5.png"])
+        b.press("u")
+        XCTAssertEqual(images, ["3.png", "4.png", "5.png"])
+        b.press("u")
+        XCTAssertEqual(images, ["2.png", "3.png", "4.png", "5.png"])
+        b.press("u")
+        XCTAssertEqual(images, ["1.png", "2.png", "3.png", "4.png", "5.png"])
+        XCTAssertEqual(Trash.batches, [])
+        b.press("u")
+        XCTAssertEqual(images.count, 5)
+        settle(b)
+    }
+
+    func testAnUndoThatCannotGoBackDoesNotBlockOlderOnes() throws {
+        let b = browser(select: "1.png")
+        b.press("xx")
+        try Data("new".utf8).write(to: dir.appendingPathComponent("2.png"))
+        b.press("u")
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("1.png")), Data("1".utf8))
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("2.png")), Data("new".utf8))
+        XCTAssertEqual(Trash.batches.joined().map(\.from.lastPathComponent), ["2.png"])
+        settle(b)
     }
 
     func testVisualModeStopsAtTheEnds() {

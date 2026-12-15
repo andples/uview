@@ -61,7 +61,7 @@ These can be changed in the `[keys]` section of the config.
 | `S` | reverse the sort |
 | `v` | select several images |
 | `x` / `dd` | move to the Bin |
-| `u` | undo the last move to the Bin |
+| `u` | undo a move to the Bin (press again to undo earlier ones) |
 | `'` then `1` to `9` | recent folders |
 | `~` | home folder |
 
