@@ -143,3 +143,125 @@ final class WrapTests: XCTestCase {
         XCTAssertEqual(list.selected, 4)
     }
 }
+
+/// Drives the browser with real keys on a folder of throwaway files.
+final class BrowserKeyTests: XCTestCase {
+    private var dir: URL!
+    private var savedSort = SortOrder.default
+
+    override func setUpWithError() throws {
+        savedSort = SortOrder.current
+        SortOrder.current = .default
+        Trash.last = []
+        dir = FileManager.default.temporaryDirectory.appendingPathComponent("uview-keys-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("empty"), withIntermediateDirectories: true)
+        for n in 1...5 { try Data("\(n)".utf8).write(to: dir.appendingPathComponent("\(n).png")) }
+    }
+
+    override func tearDownWithError() throws {
+        // Whatever a test left in the Bin is its own; take it out again.
+        for m in Trash.last { try? FileManager.default.removeItem(at: m.to) }
+        Trash.last = []
+        SortOrder.current = savedSort
+        try FileManager.default.removeItem(at: dir)
+    }
+
+    private func settle(_ b: BrowserView) {
+        // Listing happens on another queue and comes back to the main one.
+        for _ in 0..<20 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    }
+
+    private func browser(_ folder: URL? = nil, select: String? = nil) -> BrowserView {
+        let b = BrowserView(viewer: nil, dir: folder ?? dir, select: select.map { dir.appendingPathComponent($0) })
+        settle(b)
+        return b
+    }
+
+    private var images: [String] { FileList.images(in: dir).map(\.lastPathComponent) }
+
+    func testDeleteKeysInAnEmptyFolderDoNothing() {
+        let b = browser(dir.appendingPathComponent("empty"))
+        XCTAssertTrue(b.list.rows.isEmpty)
+        for keys in ["x", "X", "D", "dd", "5x", "vd"] { b.press(keys) }
+        b.typeSearch("nothing")
+        b.press("x")
+        XCTAssertEqual(Trash.last, [])
+    }
+
+    /// The temporary folder is under /var, which is a link to /private/var.
+    func testSelectsTheImageYouCameFromThroughALinkedPath() {
+        XCTAssertEqual(browser(select: "3.png").selectedItem?.name, "3.png")
+    }
+
+    func testCountAndUndo() {
+        let b = browser(select: "2.png")
+        b.press("2dd")
+        XCTAssertEqual(images, ["1.png", "4.png", "5.png"])
+        XCTAssertEqual(b.selectedItem?.name, "4.png")
+        b.press("u")
+        XCTAssertEqual(images, ["1.png", "2.png", "3.png", "4.png", "5.png"])
+        XCTAssertEqual(Trash.last, [])
+    }
+
+    func testCountAfterAnAbandonedDeleteStartsAfresh() {
+        let b = browser(select: "1.png")
+        b.press("1d2dd")
+        XCTAssertEqual(images, ["3.png", "4.png", "5.png"])
+        b.press("u")
+    }
+
+    func testNothingIsBinnedWhileAnotherFolderIsStillLoading() {
+        let b = browser(select: "1.png")
+        b.up()
+        b.press("x")   // the rows on screen are still the old folder's
+        XCTAssertEqual(images.count, 5)
+        settle(b)
+    }
+
+    func testUndoSurvivesTheBrowserClosing() {
+        browser(select: "3.png").press("x")
+        XCTAssertEqual(images.count, 4)
+        browser().press("u")
+        XCTAssertEqual(images.count, 5)
+    }
+
+    func testAFailedDeleteKeepsTheEarlierUndo() throws {
+        let b = browser(select: "1.png")
+        b.press("x")
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("2.png"))
+        b.press("x")   // 2.png is already gone, so this moves nothing
+        b.press("u")
+        XCTAssertTrue(images.contains("1.png"))
+    }
+
+    func testUndoNeverOverwritesAndKeepsWhatItCouldNotRestore() throws {
+        let b = browser(select: "1.png")
+        b.press("2x")
+        let first = dir.appendingPathComponent("1.png")
+        try Data("new".utf8).write(to: first)
+        b.press("u")
+        XCTAssertEqual(try Data(contentsOf: first), Data("new".utf8))
+        XCTAssertTrue(images.contains("2.png"))
+        XCTAssertEqual(Trash.last.map(\.from.lastPathComponent), ["1.png"])
+        settle(b)
+        try FileManager.default.removeItem(at: first)
+        b.press("u")
+        XCTAssertEqual(try Data(contentsOf: first), Data("1".utf8))
+    }
+
+    func testVisualModeStopsAtTheEnds() {
+        let b = browser(select: "4.png")
+        b.press("v5j")
+        XCTAssertEqual(b.list.marked, 4...5)   // the folder is row 0
+        b.press("d")
+        XCTAssertEqual(images, ["1.png", "2.png", "3.png"])
+        b.press("u")
+    }
+
+    func testSortingLeavesVisualMode() {
+        let b = browser(select: "2.png")
+        b.press("vjS")
+        XCTAssertNil(b.visualAnchor)
+        XCTAssertNil(b.list.marked)
+    }
+}

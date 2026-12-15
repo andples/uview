@@ -288,12 +288,12 @@ final class BrowserView: NSView {
     private(set) var count: Int?
     /// Where visual mode started (a row in the list); nil outside visual mode.
     private(set) var visualAnchor: Int?
-    /// The last batch moved to the Bin, for `u`.
-    private var lastTrashed: [Trash.Moved] = []
     /// A one-off note in the status line, cleared by the next key.
     private var message: String?
     private var loadGeneration = 0
     private var listed = true
+    /// The rows still belong to the previous folder while the new one is being read.
+    private var loading = false
 
     // Search
     private(set) var query = ""
@@ -304,7 +304,7 @@ final class BrowserView: NSView {
     private var listWidth: CGFloat { min(620, max(340, bounds.width * 0.4)) }
     private var headerHeight: CGFloat { shownRecents.isEmpty ? 26 : 44 }
 
-    init(viewer: Viewer, dir: URL, select: URL? = nil) {
+    init(viewer: Viewer?, dir: URL, select: URL? = nil) {
         self.viewer = viewer
         self.dir = dir
         super.init(frame: .zero)
@@ -484,6 +484,7 @@ final class BrowserView: NSView {
         searching = false
         endVisual()
         count = nil
+        loading = true
         loadGeneration += 1
         let gen = loadGeneration
         needsLayout = true
@@ -492,6 +493,10 @@ final class BrowserView: NSView {
             let listed = BrowserItem.list(folder)
             DispatchQueue.main.async {
                 guard let self, gen == self.loadGeneration else { return }
+                self.loading = false
+                self.endVisual()   // a selection started on the old rows means nothing on the new ones
+                self.preview.forget()
+                self.list.forget()
                 self.listed = listed != nil
                 self.items = self.sort.apply(listed ?? [])
                 self.refilter(keep: select)
@@ -509,9 +514,18 @@ final class BrowserView: NSView {
         if !query.isEmpty {
             rows.sort { $0.match.score != $1.match.score ? $0.match.score > $1.match.score : $0.index < $1.index }
         }
-        let at = keep.flatMap { k in rows.firstIndex { items[$0.index].url == k } } ?? 0
+        let at = keep.flatMap { k in
+            rows.firstIndex { items[$0.index].url == k } ?? rows.firstIndex { Self.sameFile(items[$0.index].url, k) }
+        } ?? 0
         list.set(rows, selected: at)
         selectionChanged()
+    }
+
+    /// Whether two paths name the same entry of the same folder. Listing /tmp/x gives
+    /// /private/tmp/x/..., so comparing the URLs alone isn't enough.
+    static func sameFile(_ a: URL, _ b: URL) -> Bool {
+        func folder(_ u: URL) -> String { u.deletingLastPathComponent().resolvingSymlinksInPath().path }
+        return a.lastPathComponent == b.lastPathComponent && folder(a) == folder(b)
     }
 
     var selectedItem: BrowserItem? {
@@ -532,7 +546,7 @@ final class BrowserView: NSView {
     private var shownRecents: [URL] { Recents.folders.filter { $0.path != dir.path } }
 
     func openSelected() {
-        guard let item = selectedItem else { return }
+        guard !loading, let item = selectedItem else { return }
         if item.isFolder { load(item.url, select: nil) } else { viewer?.open([item.url], fromBrowser: true) }
     }
 
@@ -558,8 +572,10 @@ final class BrowserView: NSView {
         pendingD = false
         pendingMark = false
         // A count: 1–9 starts one, 0 continues it (a lone 0 isn't a count, as in vim).
-        if m.isEmpty, !wasMark, !wasSort, let digit = Int(chars), chars.count == 1, digit > 0 || count != nil {
-            count = min(99_999, (count ?? 0) * 10 + digit)
+        // After a d or g that went nowhere it starts afresh, so "2d3dd" takes 3 rows, not 23.
+        let typed = wasD || wasG ? nil : count
+        if m.isEmpty, !wasMark, !wasSort, let digit = Int(chars), chars.count == 1, digit > 0 || typed != nil {
+            count = min(99_999, (typed ?? 0) * 10 + digit)
             needsDisplay = true
             return
         }
@@ -574,8 +590,8 @@ final class BrowserView: NSView {
             case "u": list.move(by: -half * n)
             case "f": list.move(by: list.visibleRows * n)
             case "b": list.move(by: -list.visibleRows * n)
-            case "n", "j": list.step(by: n)
-            case "p", "k": list.step(by: -n)
+            case "n", "j": step(by: n)
+            case "p", "k": step(by: -n)
             default: super.keyDown(with: event)
             }
             return
@@ -593,8 +609,8 @@ final class BrowserView: NSView {
         switch (event.keyCode, chars) {
         case (_, "g"):
             if wasG { list.select((counted ?? 1) - 1) } else { pendingG = true; count = counted }
-        case (125, _), (_, "j"): list.step(by: n)
-        case (126, _), (_, "k"): list.step(by: -n)
+        case (125, _), (_, "j"): step(by: n)
+        case (126, _), (_, "k"): step(by: -n)
         case (_, "G"): list.select(counted.map { $0 - 1 } ?? list.rows.count - 1)
         case (_, "v"), (_, "V"):
             if visualAnchor == nil { startVisual() } else { endVisual() }
@@ -624,13 +640,16 @@ final class BrowserView: NSView {
             }
         case (_, "~"): load(FileManager.default.homeDirectoryForCurrentUser, select: nil)
         case (_, ","): viewer?.perform(.settings)
-        default: super.keyDown(with: event)
+        default:
+            // A plain key set to close or quit works here too.
+            if viewer?.handleKey(event) != true { super.keyDown(with: event) }
         }
     }
 
     // MARK: Sorting
 
     func setSort(_ new: SortOrder) {
+        endVisual()   // the same rows would be different images afterwards
         sort = new
         SortOrder.current = new
         let keep = selectedItem?.url
@@ -640,6 +659,12 @@ final class BrowserView: NSView {
     }
 
     // MARK: Visual mode and the Bin
+
+    /// j and k wrap around the ends, except in visual mode: there, one step past the last row
+    /// would select everything back to the first.
+    private func step(by d: Int) {
+        if visualAnchor == nil { list.step(by: d) } else { list.move(by: d) }
+    }
 
     private func startVisual() {
         guard !list.rows.isEmpty else { return }
@@ -661,18 +686,19 @@ final class BrowserView: NSView {
 
     /// `n` rows from the cursor down, as `3x` or `3dd` take in vim.
     private func cursorRows(_ n: Int) -> ClosedRange<Int> {
-        list.selected...min(list.rows.count - 1, list.selected + max(1, n) - 1)
+        list.selected...max(list.selected, min(list.rows.count - 1, list.selected + max(1, n) - 1))
     }
 
     /// Moves the images in `rows` to the Bin (folders are left alone), keeping the cursor in place.
     private func trash(_ rows: ClosedRange<Int>) {
         endVisual()
+        guard !loading else { message = "still reading the folder"; return }
         guard !list.rows.isEmpty, rows.lowerBound >= 0, rows.upperBound < list.rows.count else { return }
         let picked = rows.map { items[list.rows[$0].index] }
         let files = picked.filter { !$0.isFolder }.map(\.url)
         guard !files.isEmpty else { message = "only images go to the Bin, not folders"; return }
         let (moved, failed) = Trash.move(files)
-        lastTrashed = moved
+        if !moved.isEmpty { Trash.last = moved }
         let gone = Set(moved.map(\.from))
         // Land on the first row after the range that's still there, else the one before.
         let after = list.rows[(rows.upperBound + 1)...].first { !gone.contains(items[$0.index].url) }
@@ -680,20 +706,22 @@ final class BrowserView: NSView {
         let keep = (after ?? before).map { items[$0.index].url }
         items.removeAll { gone.contains($0.url) }
         refilter(keep: keep)
-        var note = "\(moved.count) image\(moved.count == 1 ? "" : "s") moved to the Bin · u undo"
+        var note = "\(moved.count) image\(moved.count == 1 ? "" : "s") moved to the Bin"
+        if !moved.isEmpty { note += " · u undo" }
         if !failed.isEmpty { note += " · \(failed.count) couldn't be moved" }
         if files.count < picked.count { note += " · folders skipped" }
         message = note
     }
 
     private func undoTrash() {
-        guard !lastTrashed.isEmpty else { message = "nothing to undo"; return }
-        let restored = Trash.restore(lastTrashed)
-        lastTrashed = []
-        message = "\(restored.count) image\(restored.count == 1 ? "" : "s") put back"
-        let note = message
-        load(dir, select: restored.first)
+        guard !Trash.last.isEmpty else { message = "nothing to undo"; return }
+        let restored = Trash.restore(Trash.last)
+        // Keep what couldn't go back (its place is taken, its folder is gone), to try again.
+        Trash.last.removeAll { restored.contains($0.from) }
+        var note = "\(restored.count) image\(restored.count == 1 ? "" : "s") put back"
+        if !Trash.last.isEmpty { note += " · \(Trash.last.count) couldn't be put back" }
         message = note
+        if !restored.isEmpty { load(dir, select: restored.first) }
     }
 
     /// For the snapshot hooks: press keys as if from the keyboard ("v3jd").
@@ -780,6 +808,13 @@ final class ListView: NSView {
     private(set) var selected = 0
     /// Rows picked in visual mode.
     var marked: ClosedRange<Int>? { didSet { if marked != oldValue { needsDisplay = true } } }
+
+    /// Drops the sizes read so far, in case files changed on disk.
+    func forget() {
+        pending.values.forEach { $0.cancel() }
+        pending = [:]
+        dims = [:]
+    }
 
     private var dims: [URL: CGSize] = [:]
     private var pending: [URL: Operation] = [:]
@@ -974,6 +1009,13 @@ final class PreviewView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Drops the decoded previews, in case files changed on disk.
+    func forget() {
+        pending.values.forEach { $0.cancel() }
+        pending = [:]
+        cache.removeAllObjects()
+    }
+
     private var maxPixel: Int {
         Int(max(bounds.width, bounds.height, 400) * (window?.backingScaleFactor ?? 2))
     }
@@ -1091,6 +1133,10 @@ final class PreviewView: NSView {
 /// Moving files to the Bin and back. Nothing is ever deleted outright.
 enum Trash {
     struct Moved: Equatable { let from: URL; let to: URL }
+
+    /// The last batch moved, for `u`. Kept here because the browser goes away while an image is
+    /// open; forgotten when the window closes.
+    static var last: [Moved] = []
 
     static func move(_ urls: [URL]) -> (moved: [Moved], failed: [URL]) {
         var moved: [Moved] = [], failed: [URL] = []
