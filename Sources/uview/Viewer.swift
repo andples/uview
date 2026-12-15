@@ -71,6 +71,10 @@ final class Viewer: NSObject, NSWindowDelegate {
         }
         store.countLimit = 2 * cfg.prefetch + 5
         watcher = ConfigFile { [weak self] in self?.apply(ConfigFile.load().0) }
+        // A change that happens while the app is hidden is picked up when it's shown again.
+        for name in [NSApplication.didChangeScreenParametersNotification, NSApplication.didUnhideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(refitToScreen), name: name, object: nil)
+        }
     }
 
     var hasWindow: Bool { window?.isVisible ?? false }
@@ -400,9 +404,15 @@ final class Viewer: NSObject, NSWindowDelegate {
         window?.backgroundColor = config.background.nsColor
     }
 
-    func windowDidChangeScreen(_ notification: Notification) {
-        guard let screen = window?.screen else { return }
+    func windowDidChangeScreen(_ notification: Notification) { refitToScreen() }
+
+    /// The window is sized to its screen, so it has to follow when that screen changes: a
+    /// monitor plugged in or removed, mirroring switched, or a new resolution or scaling.
+    @objc private func refitToScreen() {
+        guard let window, window.isVisible, let screen = window.screen ?? targetScreen else { return }
         store.fitPixels = Int(max(screen.frame.width, screen.frame.height) * screen.backingScaleFactor)
+        let frame = targetFrame(on: screen)
+        if window.frame != frame { window.setFrame(frame, display: true) }
     }
 
     // MARK: Checking the look without a screen recording
